@@ -276,8 +276,12 @@ const TITLE_LIMIT = 60;
 /** The view's fields that change which pages a search finds. */
 const FILTERS = ["source", "mode", "near", "from", "to", "state", "lang", "lccn", "series"] as const;
 
-/** The example searches by canonical path. */
-const EXAMPLE_BY_PATH = new Map(EXAMPLES.map((example) => [searchPath(example.view.q ?? ""), example]));
+/** The example searches by canonical path, and by the path of the query before OCR misreadings were added. */
+const EXAMPLE_BY_PATH = new Map(
+  EXAMPLES.flatMap((example) =>
+    [example.view.q ?? "", ...(example.legacyQ ? [example.legacyQ] : [])].map((q) => [searchPath(q), example] as const),
+  ),
+);
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -337,19 +341,40 @@ export function searchTitle(view: ViewState, path = ""): string {
   if (!view.q) return TITLES.search;
   const preset = exampleForPath(path);
   const example = preset ?? EXAMPLE_BY_PATH.get(searchPath(view.q, view.mode));
+  const lead = view.source === "congress" ? "Records of Congress: " : "Newspaper coverage of ";
   if (example) {
     // Only legacy search paths keep example titles without the preset filters.
     const plain = !preset && FILTERS.every((key) => same(view[key], DEFAULTS[key]));
     const matches = FILTERS.every((key) => same(view[key], example.view[key] ?? DEFAULTS[key]));
     if (plain || matches) return exampleTitle(example);
+    // With the example's dates, other filters keep its name but not its
+    // years. Other dates may be another event ("Cuba" in 1898 is not the
+    // missile crisis), so those fall through to the query's title.
+    const dates = (["from", "to"] as const).every((key) => same(view[key], example.view[key] ?? DEFAULTS[key]));
+    if (dates) {
+      return `${lead}${shorten(exampleTopic(example), TITLE_LIMIT - lead.length - TITLE_SUFFIX.length)}${TITLE_SUFFIX}`;
+    }
   }
   const terms = view.q
     .replace(/\p{Cc}/gu, " ")
     .trim()
     .replace(/\s+/g, " ");
   if (!terms) return `Newspaper search${TITLE_SUFFIX}`;
-  const lead = view.source === "congress" ? "Records of Congress: " : "Newspaper coverage of ";
   return `${lead}${shorten(terms, TITLE_LIMIT - lead.length - TITLE_SUFFIX.length)}${TITLE_SUFFIX}`;
+}
+
+/**
+ * An example's name without the papers it was limited to, which other
+ * filters may not keep: "Krieg in German papers, 1870" is "Krieg", and
+ * "Armistice, 1918, French papers" is "Armistice, 1918". example_topic in
+ * crates/usnm-api/src/site/head.rs does the same.
+ */
+export function exampleTopic(example: Example): string {
+  const name = example.title;
+  const language = /^(.+) in ([\p{L}\p{N}]+) papers(, .+)?$/u.exec(name);
+  if (language) return language[1]!;
+  const comma = name.lastIndexOf(", ");
+  return comma > 0 && name.slice(comma + 2).endsWith(" papers") ? name.slice(0, comma) : name;
 }
 
 function subscribe(cb: () => void): () => void {
