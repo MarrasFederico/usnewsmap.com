@@ -161,6 +161,47 @@ pub enum ClaimCommands {
         #[arg(long)]
         nonce: String,
     },
+    /// Hand-off job: retire settled claims (stale-claim design, 13 Dec 2026): a claim whose
+    /// job is published and whose page the ledger shows imported after the claim's message was
+    /// queued. Without --confirm it is a dry run and writes nothing but the summary; with it,
+    /// each such claim gets a receipt under `claims/retired/`. It never touches the queue.
+    RetireSettled {
+        #[arg(long)]
+        handoff_url: String,
+        /// The lake, for the ledger.
+        #[arg(long)]
+        curated_url: String,
+        /// A settled claim, as `<doc id>:<message sha256>:<job id>`. Repeat, up to 100.
+        #[arg(
+            long = "claim",
+            value_name = "DOC_ID:MESSAGE_SHA256:JOB",
+            required = true
+        )]
+        claims: Vec<String>,
+        /// Write the receipts.
+        #[arg(long)]
+        confirm: bool,
+        /// A re-read of a retired claim's page to settle (with --confirm only), as
+        /// `<doc id>:<message sha256>:<claimed_at>:<job id>`: its `already_imported` outcome goes
+        /// in the ledger and its message is deleted. Repeat, up to 100.
+        #[arg(long = "reread", value_name = "DOC_ID:MESSAGE_SHA256:CLAIMED_AT:JOB")]
+        rereads: Vec<String>,
+        /// The queue, to delete the re-reads' messages; required with --reread.
+        #[arg(long)]
+        queue_url: Option<String>,
+        /// Where the summary goes.
+        #[arg(long)]
+        summary: PathBuf,
+        /// Echoed in the summary, so a reader can tell this run's from an older one.
+        #[arg(long)]
+        nonce: String,
+        /// The state store holding the ocr-sync lock, taken while re-reads are settled;
+        /// one of the two is required with --reread.
+        #[arg(long, conflicts_with = "cosmos")]
+        state_file: Option<PathBuf>,
+        #[arg(long)]
+        cosmos: Option<String>,
+    },
     /// Hand-off job: give claimed pages back to the queue, for the nodes.
     Release {
         #[arg(long)]
@@ -518,6 +559,84 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                 "{failed} of the claims could not be renewed; the summary names them"
             );
         }
+        ClaimCommands::RetireSettled {
+            handoff_url,
+            curated_url,
+            claims,
+            confirm,
+            rereads,
+            queue_url,
+            summary,
+            nonce,
+            state_file,
+            cosmos,
+        } => {
+            anyhow::ensure!(
+                (1..=64).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_alphanumeric()),
+                "--nonce is 1 to 64 letters or digits"
+            );
+            anyhow::ensure!(claims.len() <= 100, "retire at most 100 claims a run");
+            let claims = claims
+                .iter()
+                .map(|c| parse_retire_claim(c))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            anyhow::ensure!(rereads.len() <= 100, "settle at most 100 re-reads a run");
+            anyhow::ensure!(
+                rereads.is_empty() || (confirm && queue_url.is_some()),
+                "--reread needs --confirm and --queue-url"
+            );
+            let rereads = rereads
+                .iter()
+                .map(|c| parse_reread(c))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let handoff = usnm_store::open(&handoff_url)?;
+            let curated = usnm_store::open(&curated_url)?;
+            let queue = queue_url
+                .as_deref()
+                .map(usnm_store::queue::open)
+                .transpose()?;
+            // With re-reads, the ocr-sync lock (as enqueue, seed and claim pull take it) from
+            // before the ledger is read until the outcomes are written, so no reservation is
+            // made in between.
+            let locked = if rereads.is_empty() {
+                None
+            } else {
+                let docs: Arc<dyn DocStore> = if let Some(endpoint) = cosmos {
+                    usnm_state::docs::open_endpoint(&endpoint)?
+                } else {
+                    Arc::new(FileDocs::open(
+                        state_file.context("--reread needs --cosmos or --state-file")?,
+                    )?)
+                };
+                let state = State::new(docs);
+                let lock = usnm_ocr_local::boinc::Held::take(&state).await?;
+                Some((state, lock))
+            };
+            let body = async {
+                let ledger = usnm_ocr_local::ledger::load(curated.as_ref()).await?;
+                anyhow::Ok(
+                    x::retire_all(
+                        handoff.as_ref(),
+                        &ledger,
+                        &claims,
+                        confirm,
+                        &nonce,
+                        queue.as_deref(),
+                        Some(curated.as_ref()),
+                        &rereads,
+                        locked.as_ref().map(|(_, held)| held),
+                    )
+                    .await,
+                )
+            }
+            .await;
+            if let Some((state, lock)) = locked {
+                lock.release(&state).await?;
+            }
+            let body = body?;
+            crate::atomic(&summary, &serde_json::to_vec_pretty(&body)?)?;
+            println!("{}", body["counts"]);
+        }
         ClaimCommands::Release {
             handoff_url,
             queue_url,
@@ -560,6 +679,41 @@ pub(crate) fn parse_renew_claim(entry: &str) -> anyhow::Result<(&str, &str, Opti
     Ok((doc_id, sha, claimed_at))
 }
 
+/// `<doc id>:<message sha256>:<job id>`, as `claim retire-settled --claim` takes it.
+pub(crate) fn parse_retire_claim(entry: &str) -> anyhow::Result<(&str, &str, &str)> {
+    let parts: Vec<&str> = entry.split(':').collect();
+    let [doc_id, sha, job] = parts[..] else {
+        anyhow::bail!("--claim is <doc id>:<message sha256>:<job id>");
+    };
+    anyhow::ensure!(
+        usnm_core::ids::PageKey::from_doc_id(doc_id).is_ok()
+            && usnm_ocr_contract::boinc::is_sha256(sha)
+            && usnm_ocr_contract::boinc::is_sha256(job),
+        "--claim is <doc id>:<message sha256>:<job id>, the job id 64 lower-case hex"
+    );
+    Ok((doc_id, sha, job))
+}
+
+/// `<doc id>:<message sha256>:<claimed_at>:<job id>`; `claimed_at` (RFC 3339) has colons of its own.
+pub(crate) fn parse_reread(entry: &str) -> anyhow::Result<(&str, &str, &str, &str)> {
+    let usage = "--reread is <doc id>:<message sha256>:<claimed_at>:<job id>";
+    let mut parts = entry.splitn(3, ':');
+    let (Some(doc_id), Some(sha), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+        anyhow::bail!(usage);
+    };
+    let Some((claimed_at, job)) = rest.rsplit_once(':') else {
+        anyhow::bail!(usage);
+    };
+    anyhow::ensure!(
+        usnm_core::ids::PageKey::from_doc_id(doc_id).is_ok()
+            && usnm_ocr_contract::boinc::is_sha256(sha)
+            && usnm_ocr_contract::boinc::is_sha256(job)
+            && chrono::DateTime::parse_from_rfc3339(claimed_at).is_ok(),
+        "{usage}"
+    );
+    Ok((doc_id, sha, claimed_at, job))
+}
+
 /// A failed job's journal from the hand-off container's dispatch/.
 async fn failed_record(
     handoff: &dyn usnm_store::ObjectStore,
@@ -586,7 +740,47 @@ async fn failed_record(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_renew_claim;
+    use super::{parse_renew_claim, parse_reread, parse_retire_claim};
+
+    #[test]
+    fn a_reread_is_a_doc_id_a_message_sha256_a_claimed_at_and_a_job() {
+        let doc = "sn83045462_1890-05-03_ed-1_seq-7";
+        let (sha, job, at) = (
+            "a".repeat(64),
+            "b".repeat(64),
+            "2026-11-25T01:02:03.456789Z",
+        );
+        assert_eq!(
+            parse_reread(&format!("{doc}:{sha}:{at}:{job}")).unwrap(),
+            (doc, sha.as_str(), at, job.as_str())
+        );
+        for bad in [
+            format!("{doc}:{sha}:{job}"),
+            format!("{doc}:{sha}:yesterday:{job}"),
+            format!("{doc}:{sha}:{at}:{}", "B".repeat(64)),
+            format!("../x:{sha}:{at}:{job}"),
+        ] {
+            assert!(parse_reread(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_retired_claim_is_a_doc_id_a_message_sha256_and_a_job() {
+        let doc = "sn83045462_1890-05-03_ed-1_seq-7";
+        let (sha, job) = ("a".repeat(64), "b".repeat(64));
+        assert_eq!(
+            parse_retire_claim(&format!("{doc}:{sha}:{job}")).unwrap(),
+            (doc, sha.as_str(), job.as_str())
+        );
+        for bad in [
+            format!("{doc}:{sha}"),
+            format!("{doc}:{sha}:{job}:x"),
+            format!("{doc}:{sha}:{}", "B".repeat(64)),
+            format!("../x:{sha}:{job}"),
+        ] {
+            assert!(parse_retire_claim(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_renewed_claim_is_a_doc_id_a_message_sha256_and_maybe_claimed_at() {

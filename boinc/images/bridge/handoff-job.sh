@@ -67,6 +67,19 @@
 #                         scheduler/renew.json, or scheduler/plans/<plan>/renew.json with the
 #                         runner's BATCH_SCOPE, naming the claims renewed and those no longer held
 #                         (left as they are), and echoing the nonce
+#   HANDOFF_STEP=retire-settled HANDOFF_RETIRE=<doc_id>:<message sha256>:<job id>[,...] (up to 100)
+#                         RETIRE_NONCE=<8 to 64 letters or digits> [RETIRE_CONFIRM=1]
+#                         [HANDOFF_REREAD=<doc_id>:<message sha256>:<claimed_at>:<job id>[,...]]
+#                         checks held claims whose job is published against the ledger (the page
+#                         imported after the claim's message was queued) and, only with
+#                         RETIRE_CONFIRM=1, writes each one's receipt under claims/retired/
+#                         (usnm-boinc claim retire-settled); a dry run without it. With
+#                         HANDOFF_REREAD (RETIRE_CONFIRM=1 and QUEUE_URL only), settles each
+#                         re-read of a page retired in the same run: checks the claim is that
+#                         message (sha256 and claimed_at), records the ledger outcome
+#                         already_imported, then deletes the message. Writes
+#                         scheduler/retire-settled.json, or
+#                         scheduler/plans/<plan>/retire-settled.json with the runner's BATCH_SCOPE
 #   HANDOFF_STEP=dead-letter JOB_IDS=<id>[,<id>...]
 #                         puts claimed pages whose BOINC workunit failed for good on
 #                         ocr-deadletter and deletes their messages (#1154)
@@ -558,7 +571,51 @@ case "${HANDOFF_STEP:-}" in
       usnm-boinc handoff put --from "$work/renew" --to-url "$HANDOFF_URL" --prefix "$renew_prefix"
     fi
     exit "$rc" ;;
+  retire-settled)
+    # Settled claims retired (stale-claim design, 13 Dec 2026): a dry run unless RETIRE_CONFIRM=1.
+    [[ ${RETIRE_NONCE:-} =~ ^[A-Za-z0-9]{8,64}$ ]] || fail "RETIRE_NONCE is 8 to 64 letters or digits"
+    [ -n "${HANDOFF_RETIRE:-}" ] || fail "HANDOFF_RETIRE names the claims to retire"
+    IFS=, read -r -a retire_claims <<< "$HANDOFF_RETIRE"
+    [ "${#retire_claims[@]}" -le 100 ] || fail "HANDOFF_RETIRE is at most 100 claims"
+    retire_args=()
+    for c in "${retire_claims[@]}"; do
+      [[ $c =~ ^[A-Za-z0-9_-]+:[0-9a-f]{64}:[0-9a-f]{64}$ ]] ||
+        fail "HANDOFF_RETIRE is <doc_id>:<message sha256>:<job id>[,...]"
+      retire_args+=(--claim "$c")
+    done
+    case ${RETIRE_CONFIRM:-} in
+      1) retire_args+=(--confirm) ;;
+      "") ;;
+      *) fail "RETIRE_CONFIRM is 1 or unset" ;;
+    esac
+    if [ -n "${HANDOFF_REREAD:-}" ]; then
+      [ "${RETIRE_CONFIRM:-}" = 1 ] || fail "HANDOFF_REREAD needs RETIRE_CONFIRM=1"
+      [ -n "${QUEUE_URL:-}" ] || fail "HANDOFF_REREAD needs QUEUE_URL"
+      IFS=, read -r -a retire_rereads <<< "$HANDOFF_REREAD"
+      [ "${#retire_rereads[@]}" -le 100 ] || fail "HANDOFF_REREAD is at most 100 re-reads"
+      for r in "${retire_rereads[@]}"; do
+        [[ $r =~ ^[A-Za-z0-9_-]+:[0-9a-f]{64}:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z:[0-9a-f]{64}$ ]] ||
+          fail "HANDOFF_REREAD is <doc_id>:<message sha256>:<claimed_at>:<job id>[,...]"
+        retire_args+=(--reread "$r")
+      done
+      # The ocr-sync lock, as the claim step takes it, while the ledger is read and written.
+      retire_args+=(--queue-url "$QUEUE_URL" --cosmos "$COSMOS_ENDPOINT")
+    fi
+    retire_prefix=scheduler
+    if [ -n "${BATCH_SCOPE:-}" ]; then
+      [[ $BATCH_SCOPE =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "BATCH_SCOPE is a plan name: lower-case letters, digits and dashes"
+      retire_prefix=scheduler/plans/$BATCH_SCOPE
+    fi
+    mkdir -p "$work/retire"
+    rc=0
+    usnm-boinc claim retire-settled --handoff-url "$HANDOFF_URL" --curated-url "$CURATED_URL" \
+      --summary "$work/retire/retire-settled.json" --nonce "$RETIRE_NONCE" "${retire_args[@]}" || rc=$?
+    if [ -f "$work/retire/retire-settled.json" ]; then
+      usnm-boinc handoff put --from "$work/retire" --to-url "$HANDOFF_URL" --prefix "$retire_prefix"
+    fi
+    exit "$rc" ;;
   dead-letter)
+    # Pages whose BOINC workunit failed for good (#1154)  dead-letter)
     # Pages whose BOINC workunit failed for good (#1154): to ocr-deadletter, and their messages
     # deleted, so they aren't taken again as the same job.
     [ -n "${QUEUE_URL:-}" ] || fail "QUEUE_URL is not set (the job's own setting)"
@@ -723,5 +780,5 @@ case "${HANDOFF_STEP:-}" in
     fi
     usnm-boinc quality texts-export --curated-url "$CURATED_URL" --out-dir "$work/texts" "${doc_args[@]}"
     usnm-boinc handoff put --from "$work/texts" --to-url "$HANDOFF_URL" --prefix texts ;;
-  *) fail "HANDOFF_STEP must be export, claim, renew, release, dead-letter, deadline-retry, retry, collect, line-report or texts-export" ;;
+  *) fail "HANDOFF_STEP must be export, claim, renew, retire-settled, release, dead-letter, deadline-retry, retry, collect, line-report or texts-export" ;;
 esac

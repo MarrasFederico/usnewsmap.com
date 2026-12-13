@@ -5115,6 +5115,183 @@ class RenewFake(QueueFake):
                 "failed": []}
 
 
+class RetireFake(QueueFake):
+    """The retire-settled step (stale-claim design, 13 Dec 2026): what it was asked, and its
+    summary. `refuse` names doc ids the step refuses; `reread_refuse` names doc ids whose
+    re-read it refuses (the claim is another one); `fail` makes the step raise."""
+
+    def __init__(self, waiting):
+        super().__init__(waiting)
+        self.retirements = []
+        self.rereads = []
+        self.refuse = set()
+        self.reread_refuse = set()
+        self.fail = None
+
+    def retire_settled(self, claims, confirm, rereads=()):
+        self.actions.append(("retire-settled", len(claims), confirm))
+        self.retirements.append((list(claims), confirm))
+        if rereads:
+            self.rereads.append(list(rereads))
+        if self.fail:
+            raise self.fail
+        done = "retired" if confirm else "retirable"
+        retired = {doc for doc, _, _ in claims if doc not in self.refuse} if confirm else set()
+        return {"schema_version": 1, "nonce": "n", "confirm": confirm,
+                "settled": [{"doc_id": doc, "message_sha256": sha, "job": job, "done": done}
+                            for doc, sha, job in claims if doc not in self.refuse],
+                "refused": [{"doc_id": doc, "message_sha256": sha, "job": job, "why": "queued again"}
+                            for doc, sha, job in claims if doc in self.refuse],
+                "rereads": [{"doc_id": doc, "message_sha256": sha, "claimed_at": at, "job": job,
+                             **({"done": "deleted"} if doc in retired and doc not in self.reread_refuse
+                                and (doc, sha) not in self.reread_refuse
+                                else {"why": "the claim for it is another claim"})}
+                            for doc, sha, at, job in rereads]}
+
+
+class RetireSettledTests(unittest.TestCase):
+    """Stale-claim design (13 Dec 2026): a published page's claim is retired once its import
+    settled it, so the page's newer message is taken as new work, not a conflict."""
+
+    def setUp(self):
+        self.config = queue_config()
+        self.state = {}
+        self.fake = RetireFake([])
+        self.page = message(1)["page"]
+        self.journals = {self.page: record(self.page, 1, "published")}
+
+    def feed(self, mode):
+        if mode is not None:
+            self.config["retire_settled"] = mode
+        return batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
+
+    def newer(self):
+        item = leased(1, NOW - 60, NOW + 3600)
+        item["message_sha256"] = "e" * 64
+        return item
+
+    def test_off_by_default_a_newer_message_is_still_a_conflict(self):
+        feed = self.feed(None)
+        feed.record([message(1)], 1, now=NOW)
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer()], 1, self.journals, now=NOW)
+        feed.retire_sweep(self.journals, NOW)
+        self.assertEqual(self.fake.retirements, [])
+
+    def test_a_dry_run_asks_without_confirming_and_keeps_the_conflict(self):
+        feed = self.feed("dry-run")
+        feed.record([message(1)], 1, now=NOW)
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertEqual(self.fake.retirements,
+                         [([(message(1)["doc_id"], message(1)["message_sha256"], "1".zfill(64))], False)])
+        self.assertEqual(self.state["claims"][self.page]["message"], message(1)["message_sha256"])
+        self.assertNotIn("retired_claims", self.state)
+        # The sweep doesn't ask again within a day.
+        feed.retire_sweep(self.journals, NOW + 60)
+        self.assertEqual(len(self.fake.retirements), 1)
+        feed.retire_sweep(self.journals, NOW + batch.RETIRE_RECHECK_SECS)
+        self.assertEqual(len(self.fake.retirements), 2)
+
+    def assert_settled_reread(self):
+        # The plan keeps its claim and journal; the step was asked to settle the newer message
+        # as that very claim (sha256 and claimed_at), with the old claim it retires.
+        self.assertEqual(self.state["claims"][self.page]["message"], message(1)["message_sha256"])
+        self.assertEqual(self.fake.rereads[-1],
+                         [(message(1)["doc_id"], "e" * 64, self.newer()["claimed_at"], "1".zfill(64))])
+        self.assertEqual(self.fake.retirements[-1],
+                         ([(message(1)["doc_id"], message(1)["message_sha256"], "1".zfill(64))], True))
+        self.assertFalse([a for a in self.fake.actions if a[0] == "export"])
+
+    def test_a_confirmed_retirement_settles_the_newer_message_as_done(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assert_settled_reread()
+
+    def test_the_sweep_retires_ahead_and_the_newer_message_is_still_checked_by_the_step(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.retire_sweep(self.journals, NOW)
+        self.assertEqual(self.state["claims"][self.page]["retired"], "1".zfill(64))
+        feed.retire_sweep(self.journals, NOW)
+        self.assertEqual(len(self.fake.retirements), 1)
+        feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertEqual(len(self.fake.retirements), 2)
+        self.assert_settled_reread()
+
+    def test_a_reread_the_step_refuses_stays_a_conflict(self):
+        # Claimed again since (another claimed_at): the step neither records nor deletes it.
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        self.fake.reread_refuse = {message(1)["doc_id"]}
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertEqual(len(self.fake.rereads), 1)
+
+    def test_two_rereads_of_one_page_each_keep_their_own_result(self):
+        # The step deletes one and refuses the other: the refused one is still a conflict.
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        first, second = self.newer(), leased(1, NOW - 30, NOW + 3600)
+        second["message_sha256"] = "f" * 64
+        self.fake.reread_refuse = {(message(1)["doc_id"], "e" * 64)}
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([first, second], 2, self.journals, now=NOW)
+        self.assertEqual(len(self.fake.rereads[-1]), 2)
+
+    def test_a_reread_without_claimed_at_is_not_settled(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        item = message(1)
+        item["message_sha256"] = "e" * 64
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([item], 1, self.journals, now=NOW)
+        self.assertEqual(self.fake.rereads, [])
+
+    def test_a_retired_claim_in_dry_run_mode_is_asked_again_and_stays_a_conflict(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.retire_sweep(self.journals, NOW)
+        feed = self.feed("dry-run")
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertEqual(self.fake.retirements[-1][1], False)
+        self.assertEqual(self.fake.rereads, [])
+
+    def test_a_refused_retirement_stays_a_conflict(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        self.fake.refuse = {message(1)["doc_id"]}
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertEqual(self.state["claims"][self.page]["message"], message(1)["message_sha256"])
+
+    def test_an_unpublished_journal_is_not_asked_about(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.retire_sweep({self.page: record(self.page, 1, "submitted")}, NOW)
+        self.assertEqual(self.fake.retirements, [])
+
+    def test_a_failed_sweep_is_logged_and_does_not_fail_the_tick(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        self.fake.fail = RuntimeError("step failed")
+        feed.retire_sweep(self.journals, NOW)
+        self.assertNotIn("retired", self.state["claims"][self.page])
+
+    def test_the_config_mode_is_checked(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent.resolve()) as tmp:
+            path = Path(tmp) / "config.json"
+            good = {k: v for k, v in self.config.items() if k != "pages"}
+            for mode in ("off", "dry-run", "confirm"):
+                path.write_text(json.dumps({**good, "retire_settled": mode}))
+                self.assertEqual(batch.load_config(path)["retire_settled"], mode)
+            path.write_text(json.dumps({**good, "retire_settled": "yes"}))
+            with self.assertRaisesRegex(ValueError, "retire_settled"):
+                batch.load_config(path)
+
+
 class ClaimLeaseRenewalTests(unittest.TestCase):
     """#2146: a plan renews, each tick, the leases of the claims it still holds, so a held
     page never comes back to the queue for another plan to claim."""

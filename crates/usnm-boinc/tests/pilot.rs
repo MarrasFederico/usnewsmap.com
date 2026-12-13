@@ -4094,6 +4094,280 @@ mod queue_feed {
         (f, failed, newer)
     }
 
+    /// The stale-claim case (13 Dec 2026): the page's job was published and the ledger shows
+    /// the page imported at `imported`, after its first message; with `requeued`, the page was
+    /// queued again at that time and claimed into the hand-off container. Returns the published
+    /// journal, which is in the hand-off container, and the old message's sha256.
+    async fn settled(imported: i64, requeued: Option<i64>) -> (Fed, usnm_boinc::Record, String) {
+        let mut f = fed(true).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        publish_claim(&f, &claims).await;
+        let old = handoff_claim(&f).await;
+        let sha = usnm_ocr_contract::boinc::sha256(old.text.as_bytes());
+        f.fx.options.claims = Some(claims);
+        let id = f.fx.export().await;
+        let mut record = usnm_boinc::load(&f.fx.options.root, &id).unwrap();
+        record.stage = Stage::Published;
+        f.handoff
+            .put(
+                &format!("dispatch/jobs/{id}/record.json"),
+                serde_json::to_vec(&record).unwrap(),
+                "application/json",
+            )
+            .await
+            .unwrap();
+        let first = f.queued.queued_at;
+        let at = first + chrono::Duration::seconds(imported);
+        ledger::write_outcomes(
+            f.fx.stores.curated.as_ref(),
+            &[ledger::Outcome {
+                doc_id: DOC.into(),
+                outcome: ledger::IMPORTED.into(),
+                cause: None,
+                kind: None,
+                source: "boinc-part".into(),
+                at,
+                run: "sync".into(),
+                message_sha256: None,
+            }],
+            at,
+            &format!("sync-{}", at.timestamp_micros()),
+        )
+        .await
+        .unwrap();
+        if let Some(requeued) = requeued {
+            requeue(
+                &mut f,
+                first + chrono::Duration::seconds(requeued),
+                "claims2",
+                Duration::from_secs(3600),
+            )
+            .await;
+        }
+        (f, record, sha)
+    }
+
+    #[tokio::test]
+    async fn a_published_claim_imported_before_its_page_was_queued_again_is_retired_once_confirmed()
+    {
+        let (f, record, sha) = settled(1, Some(2)).await;
+        let ledger = ledger::load(f.fx.stores.curated.as_ref()).await.unwrap();
+        let id = record.job.id.as_str();
+        let path = claim::retired_path(id, &sha);
+        let newer = handoff_claim(&f).await;
+        let queued = f.fx.stores.queue.approximate_count(BULK).await.unwrap();
+        // A dry run says so and writes nothing.
+        let dry = claim::retire_settled(f.handoff.as_ref(), &ledger, DOC, &sha, id, false)
+            .await
+            .unwrap();
+        assert_eq!(dry, claim::RetiredDone::Retirable);
+        assert!(f.handoff.get(&path).await.unwrap().is_none());
+        let done = claim::retire_settled(f.handoff.as_ref(), &ledger, DOC, &sha, id, true)
+            .await
+            .unwrap();
+        assert_eq!(done, claim::RetiredDone::Retired);
+        let receipt: claim::Retired =
+            serde_json::from_slice(&f.handoff.get(&path).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            (
+                receipt.doc_id.as_str(),
+                receipt.job.as_str(),
+                receipt.message_sha256.as_str()
+            ),
+            (DOC, id, sha.as_str())
+        );
+        assert_eq!(receipt.import_source, "boinc-part");
+        // Again, confirmed or not: already done. The newer claim and its message are untouched.
+        for confirm in [true, false] {
+            assert_eq!(
+                claim::retire_settled(f.handoff.as_ref(), &ledger, DOC, &sha, id, confirm)
+                    .await
+                    .unwrap(),
+                claim::RetiredDone::Already
+            );
+        }
+        assert_eq!(handoff_claim(&f).await, newer);
+        assert_eq!(
+            f.fx.stores.queue.approximate_count(BULK).await.unwrap(),
+            queued
+        );
+        // The summary lists each claim with what was done or why not.
+        let other = "0".repeat(64);
+        let body = claim::retire_all(
+            f.handoff.as_ref(),
+            &ledger,
+            &[(DOC, sha.as_str(), id), (DOC, other.as_str(), id)],
+            true,
+            "n1",
+            None,
+            None,
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(body["nonce"], "n1");
+        assert_eq!(body["settled"][0]["done"], "already_retired");
+        assert_eq!(body["settled"][1]["done"], "retired");
+        assert_eq!(body["counts"]["refused"], 0);
+        // The re-read: settled only as this very claim (sha256 and claimed_at), then its
+        // already_imported outcome is in the ledger and its message deleted.
+        let newer_sha = usnm_ocr_contract::boinc::sha256(newer.text.as_bytes());
+        let q = f.fx.stores.queue.as_ref();
+        let curated = f.fx.stores.curated.as_ref();
+        let handoff = f.handoff.clone();
+        let (ledger_ref, sha_ref, newer_ref) = (&ledger, &sha, &newer_sha);
+        let settle = |at: String| {
+            let handoff = handoff.clone();
+            async move {
+                claim::retire_all(
+                    handoff.as_ref(),
+                    ledger_ref,
+                    &[(DOC, sha_ref.as_str(), id)],
+                    true,
+                    "n3",
+                    Some(q),
+                    Some(curated),
+                    &[(DOC, newer_ref.as_str(), at.as_str(), id)],
+                    None,
+                )
+                .await
+            }
+        };
+        // A ledger whose latest reservation for the page isn't this message's: refused.
+        let mut stale = ledger.clone();
+        stale.queued.remove(DOC);
+        let body = claim::retire_all(
+            f.handoff.as_ref(),
+            &stale,
+            &[(DOC, sha.as_str(), id)],
+            true,
+            "n4",
+            Some(q),
+            Some(curated),
+            &[(DOC, newer_sha.as_str(), newer.claimed_at.as_str(), id)],
+            None,
+        )
+        .await;
+        assert!(body["rereads"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("latest reservation"));
+        assert_eq!(handoff_claim(&f).await, newer);
+        let wrong = settle("2020-01-01T00:00:00.000000Z".into()).await;
+        assert!(wrong["rereads"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("another claim"));
+        assert_eq!(handoff_claim(&f).await, newer);
+        // Another re-read settled by the same run today already wrote its outcome: this one
+        // goes in its own file, not a clash.
+        let today = Utc::now();
+        ledger::write_outcomes(
+            curated,
+            &[ledger::Outcome {
+                doc_id: "sn99999999_1900-01-01_ed-1_seq-9".into(),
+                outcome: ledger::ALREADY_IMPORTED.into(),
+                cause: None,
+                kind: None,
+                source: "retired:x".into(),
+                at: today,
+                run: "n3".into(),
+                message_sha256: None,
+            }],
+            today,
+            "n3",
+        )
+        .await
+        .unwrap();
+        let body = settle(newer.claimed_at.clone()).await;
+        assert_eq!(body["rereads"][0]["done"], "deleted", "{body}");
+        assert_eq!(
+            handoff_claim(&f).await.ended.as_deref(),
+            Some("reread_settled")
+        );
+        let after = ledger::load(curated).await.unwrap();
+        let outcome = after.outcomes.get(DOC).unwrap();
+        assert_eq!(outcome.outcome, ledger::ALREADY_IMPORTED);
+        assert_eq!(outcome.message_sha256.as_deref(), Some(newer_sha.as_str()));
+        // Stamped after the message's own row, so the row is no longer outstanding.
+        assert!(after.outstanding(DOC).is_none());
+        let left = f.fx.stores.queue.approximate_count(BULK).await.unwrap();
+        assert!(left < queued, "{left} {queued}");
+        // Ended now: settling it again is refused, and nothing else is written.
+        let again = settle(newer.claimed_at.clone()).await;
+        assert!(again["rereads"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("ended"));
+    }
+
+    #[tokio::test]
+    async fn a_claim_queued_again_before_its_import_is_not_retired() {
+        // Queued again at 1 s, imported at 2 s: the newer message may be a second attempt.
+        let (mut f, record, sha) = settled(2, None).await;
+        let at = f.queued.queued_at + chrono::Duration::seconds(1);
+        f.queued.queued_at = at;
+        f.queued.attempt += 1;
+        ledger::write_queued(
+            f.fx.stores.curated.as_ref(),
+            std::slice::from_ref(&f.queued),
+            at,
+            "requeue-early",
+        )
+        .await
+        .unwrap();
+        let ledger = ledger::load(f.fx.stores.curated.as_ref()).await.unwrap();
+        let id = record.job.id.as_str();
+        for confirm in [false, true] {
+            let e = claim::retire_settled(f.handoff.as_ref(), &ledger, DOC, &sha, id, confirm)
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains("queued again before"), "{e}");
+        }
+        assert!(f
+            .handoff
+            .get(&claim::retired_path(id, &sha))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unpublished_or_unimported_claim_is_not_retired() {
+        let (f, mut record, sha) = settled(1, None).await;
+        let ledger = ledger::load(f.fx.stores.curated.as_ref()).await.unwrap();
+        // Published and imported, never queued again: retirable.
+        assert!(claim::retirable(&record, &ledger, DOC, &sha).is_ok());
+        let e = claim::retirable(&record, &ledger::Ledger::default(), DOC, &sha).unwrap_err();
+        assert!(e.to_string().contains("no outcome"), "{e}");
+        for stage in [Stage::Submitted, Stage::Failed, Stage::Reserved] {
+            record.stage = stage;
+            let e = claim::retirable(&record, &ledger, DOC, &sha).unwrap_err();
+            assert!(e.to_string().contains("not published"), "{e}");
+        }
+        record.stage = Stage::Published;
+        let e = claim::retirable(&record, &ledger, "sn00000000_1900-01-01_ed-1_seq-1", &sha)
+            .unwrap_err();
+        assert!(e.to_string().contains("is not"), "{e}");
+        // No journal: refused, and the summary says why.
+        let body = claim::retire_all(
+            f.handoff.as_ref(),
+            &ledger,
+            &[(DOC, sha.as_str(), &"c".repeat(64))],
+            true,
+            "n2",
+            None,
+            None,
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(body["counts"]["refused"], 1);
+        let why = body["refused"][0]["why"].as_str().unwrap();
+        assert!(why.contains("no journal"), "{why}");
+    }
+
     async fn handoff_claim(f: &Fed) -> claim::Claim {
         claim::Claim::load(&f.handoff.get(&claim::path(DOC)).await.unwrap().unwrap()).unwrap()
     }

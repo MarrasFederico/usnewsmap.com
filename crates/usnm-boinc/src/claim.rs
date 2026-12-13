@@ -1358,6 +1358,355 @@ pub async fn deadline_retry(
     Ok(report)
 }
 
+/// The version of a [`Retired`] receipt.
+pub const RETIRED_VERSION: u32 = 1;
+
+/// Where the receipt that retires the claim of `job`'s page, for its message
+/// `message_sha256`, is.
+pub fn retired_path(job: &str, message_sha256: &str) -> String {
+    format!("claims/retired/{job}/{message_sha256}.json")
+}
+
+/// A settled claim retired (stale-claim design, 13 Dec 2026): the plan's journal for the page
+/// is published, and the ledger shows the page imported after the claim's message was queued.
+/// The claim's work is done; a newer message for the page is new work, not a second attempt.
+/// Written at [`retired_path`]; the controller takes a newer claim for the page only with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retired {
+    pub v: u32,
+    pub doc_id: String,
+    pub job: String,
+    /// The sha256 of the retired claim's queue text, as the controller holds it.
+    pub message_sha256: String,
+    /// The retired job's ledger row's `queued_at`.
+    pub queued_at: String,
+    /// The ledger's import of the page after it, and where the import came from.
+    pub imported_at: String,
+    pub import_source: String,
+}
+
+/// Why the claim of `record`'s page can't be retired, or the receipt that retires it. It checks
+/// only what the journal and the ledger say: the job is the page's, it is published and
+/// queue-fed, and the page's latest ledger outcome is an import after the job's message was
+/// queued. A page queued again since then must have been queued after that import, so the
+/// newer message is new work and not a second attempt at the old one.
+pub fn retirable(
+    record: &crate::Record,
+    ledger: &Ledger,
+    doc_id: &str,
+    message_sha256: &str,
+) -> anyhow::Result<Retired> {
+    let job = &record.job.id;
+    ensure!(
+        record.job.message.key()?.doc_id() == doc_id,
+        "job {job} is not {doc_id}'s"
+    );
+    ensure!(
+        record.stage == crate::Stage::Published,
+        "job {job} is not published"
+    );
+    let row = record
+        .ledger
+        .as_ref()
+        .with_context(|| format!("job {job} has no ledger row: it is not queue-fed"))?;
+    let queued_at = chrono::DateTime::parse_from_rfc3339(&row.queued_at)?.with_timezone(&Utc);
+    let outcome = ledger
+        .outcomes
+        .get(doc_id)
+        .with_context(|| format!("the ledger has no outcome for {doc_id}"))?;
+    ensure!(
+        outcome.outcome == usnm_ocr_local::ledger::IMPORTED && outcome.at > queued_at,
+        "the ledger's latest outcome for {doc_id} is not an import after job {job}'s message"
+    );
+    if let Some(latest) = ledger.queued.get(doc_id) {
+        ensure!(
+            latest.queued_at <= queued_at || latest.queued_at > outcome.at,
+            "{doc_id} was queued again before its import: the newer message may be another attempt"
+        );
+    }
+    Ok(Retired {
+        v: RETIRED_VERSION,
+        doc_id: doc_id.to_owned(),
+        job: job.clone(),
+        message_sha256: message_sha256.to_owned(),
+        queued_at: row.queued_at.clone(),
+        imported_at: outcome.at.to_rfc3339_opts(SecondsFormat::Micros, true),
+        import_source: outcome.source.clone(),
+    })
+}
+
+/// What [`retire_settled`] did with one claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetiredDone {
+    /// A dry run: it could be retired; nothing was written.
+    Retirable,
+    /// Its receipt was written.
+    Retired,
+    /// Its receipt was there already, the same.
+    Already,
+}
+
+impl RetiredDone {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Retirable => "retirable",
+            Self::Retired => "retired",
+            Self::Already => "already_retired",
+        }
+    }
+}
+
+/// Retire the settled claim of `job`'s page `doc_id`, held for the message `message_sha256`:
+/// check it with [`retirable`] and, with `confirm`, write its [`Retired`] receipt once. It never
+/// touches the queue, the claim file or a newer message: the newer message is the feeder's work.
+/// A rerun finds the same receipt and changes nothing; a different one there is refused.
+pub async fn retire_settled(
+    handoff: &dyn ObjectStore,
+    ledger: &Ledger,
+    doc_id: &str,
+    message_sha256: &str,
+    job: &str,
+    confirm: bool,
+) -> anyhow::Result<RetiredDone> {
+    ensure!(
+        job.len() == 64 && job.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "invalid job id"
+    );
+    ensure!(
+        usnm_ocr_contract::boinc::is_sha256(message_sha256),
+        "invalid message sha256"
+    );
+    let path = retired_path(job, message_sha256);
+    if let Some(saved) = handoff.get(&path).await? {
+        let saved: Retired = serde_json::from_slice(&saved)?;
+        ensure!(
+            saved.v == RETIRED_VERSION
+                && saved.doc_id == doc_id
+                && saved.job == job
+                && saved.message_sha256 == message_sha256,
+            "{path} is not the receipt for {doc_id}"
+        );
+        return Ok(RetiredDone::Already);
+    }
+    let bytes = handoff
+        .get(&format!("dispatch/jobs/{job}/record.json"))
+        .await?
+        .with_context(|| format!("no journal for job {job}"))?;
+    let record: crate::Record = serde_json::from_slice(&bytes)?;
+    record.job.validate()?;
+    ensure!(
+        record.job.id == job,
+        "job {job}'s journal names another job"
+    );
+    let receipt = retirable(&record, ledger, doc_id, message_sha256)?;
+    if !confirm {
+        return Ok(RetiredDone::Retirable);
+    }
+    if handoff
+        .put_new(
+            &path,
+            serde_json::to_vec_pretty(&receipt)?,
+            "application/json",
+        )
+        .await?
+    {
+        Ok(RetiredDone::Retired)
+    } else {
+        Ok(RetiredDone::Already)
+    }
+}
+
+/// What [`settle_reread`] did with a re-read's claim.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reread {
+    /// Its `already_imported` outcome is in the ledger and its message deleted.
+    Deleted,
+    /// Its outcome is in the ledger, but the receipt no longer held the message (deleted, or
+    /// taken again after its lease): a copy that comes back is settled by the ledger.
+    LeaseLost,
+}
+
+impl Reread {
+    pub fn word(&self) -> &'static str {
+        match self {
+            Reread::Deleted => "deleted",
+            Reread::LeaseLost => "lease_lost",
+        }
+    }
+}
+
+/// Settle a re-read of a retired claim's page (the maintainer's decision, 13 Dec 2026): the page
+/// was imported, so no job is made. The claim file must still be this claim, by its message's
+/// sha256 and `claimed_at` (as [`renew`] checks), and not ended. The ledger gets an
+/// [`ALREADY_IMPORTED`](usnm_ocr_local::ledger::ALREADY_IMPORTED) outcome for it first, so the
+/// seeder never queues it again, then its message is deleted and the claim ended
+/// `reread_settled`. The caller holds the `ocr-sync` lock and loaded `ledger` under it: the
+/// message must be the page's latest reservation there. The outcome is stamped after the page's
+/// latest outcome in the ledger and the message's own `queued_at`, so it supersedes both, and is written to its
+/// own file, `<run>-<first 16 of the sha256>`.
+#[allow(clippy::too_many_arguments)]
+pub async fn settle_reread(
+    handoff: &dyn ObjectStore,
+    queue: &dyn Queue,
+    curated: &dyn ObjectStore,
+    doc_id: &str,
+    message_sha256: &str,
+    claimed_at: &str,
+    job: &str,
+    run: &str,
+    ledger: &Ledger,
+    held: Option<&usnm_ocr_local::boinc::Held>,
+) -> anyhow::Result<Reread> {
+    let Some(mut claim) = load(handoff, doc_id).await? else {
+        bail!("no claim for {doc_id}");
+    };
+    ensure!(
+        usnm_ocr_contract::boinc::sha256(claim.text.as_bytes()) == message_sha256
+            && claim.claimed_at == claimed_at,
+        "the claim for {doc_id} is another claim"
+    );
+    ensure!(claim.ended.is_none(), "the claim for {doc_id} has ended");
+    // After the page's latest outcome and this message's own ledger row, whatever the clock
+    // says, so this outcome is the page's from now on and the row is no longer outstanding.
+    let queued_at = chrono::DateTime::parse_from_rfc3339(&claim.ledger.queued_at)
+        .with_context(|| format!("the claim for {doc_id} has an invalid queued_at"))?
+        .with_timezone(&Utc);
+    // The message must be the page's latest reservation (the caller holds the ocr-sync lock,
+    // so no newer one can appear before the outcome is written).
+    ensure!(
+        ledger
+            .queued
+            .get(doc_id)
+            .is_some_and(|q| q.queued_at == queued_at),
+        "the ledger's latest reservation for {doc_id} is not this message's"
+    );
+    let latest_outcome = ledger.outcomes.get(doc_id).map(|o| o.at);
+    let floor = latest_outcome.map_or(queued_at, |at| at.max(queued_at));
+    let now = Utc::now().max(floor + chrono::Duration::microseconds(1));
+    // One outcomes file per message: a run settles many re-reads, maybe on one day.
+    let run = format!("{run}-{}", &message_sha256[..16]);
+    let run = run.as_str();
+    // The ocr-sync lease still held, or the ledger read under it may be stale.
+    if let Some(held) = held {
+        held.check()?;
+    }
+    usnm_ocr_local::ledger::write_outcomes(
+        curated,
+        &[usnm_ocr_local::ledger::Outcome {
+            doc_id: doc_id.to_string(),
+            outcome: usnm_ocr_local::ledger::ALREADY_IMPORTED.into(),
+            cause: None,
+            kind: None,
+            source: format!("retired:{job}"),
+            at: now,
+            run: run.to_string(),
+            message_sha256: Some(message_sha256.to_string()),
+        }],
+        now,
+        run,
+    )
+    .await?;
+    let done = match queue.delete(&claim.received()).await {
+        Ok(()) => Reread::Deleted,
+        Err(e) if e.downcast_ref::<LeaseLost>().is_some() => Reread::LeaseLost,
+        Err(e) => return Err(e),
+    };
+    claim.ended = Some("reread_settled".into());
+    save(handoff, doc_id, &claim).await?;
+    Ok(done)
+}
+
+/// [`retire_settled`] each of `claims` (doc id, message sha256, job), in order, for the step's
+/// summary. A claim that can't be retired is listed with why and doesn't stop the rest. With
+/// `confirm`, each of `rereads` (doc id, message sha256, `claimed_at`, job) whose doc's claim in
+/// `claims` is retired here, under that job, is settled with [`settle_reread`].
+#[allow(clippy::too_many_arguments)]
+pub async fn retire_all(
+    handoff: &dyn ObjectStore,
+    ledger: &Ledger,
+    claims: &[(&str, &str, &str)],
+    confirm: bool,
+    nonce: &str,
+    queue: Option<&dyn Queue>,
+    curated: Option<&dyn ObjectStore>,
+    rereads: &[(&str, &str, &str, &str)],
+    held: Option<&usnm_ocr_local::boinc::Held>,
+) -> serde_json::Value {
+    let (mut done, mut refused) = (Vec::new(), Vec::new());
+    let mut retired = std::collections::BTreeSet::new();
+    for &(doc_id, message_sha256, job) in claims {
+        let entry =
+            serde_json::json!({"doc_id": doc_id, "message_sha256": message_sha256, "job": job});
+        match retire_settled(handoff, ledger, doc_id, message_sha256, job, confirm).await {
+            Ok(how) => {
+                if confirm && how != RetiredDone::Retirable {
+                    retired.insert((doc_id, job));
+                }
+                let mut entry = entry;
+                entry["done"] = how.word().into();
+                done.push(entry);
+            }
+            Err(e) => {
+                let mut entry = entry;
+                entry["why"] = format!("{e:#}")
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+                    .into();
+                refused.push(entry);
+            }
+        }
+    }
+    let mut settled_rereads = Vec::new();
+    for &(doc_id, message_sha256, claimed_at, job) in rereads {
+        let mut entry = serde_json::json!({"doc_id": doc_id, "message_sha256": message_sha256,
+                                           "claimed_at": claimed_at, "job": job});
+        let result = match (queue, curated) {
+            _ if !retired.contains(&(doc_id, job)) => Err(anyhow::anyhow!(
+                "its page's claim isn't retired in this run"
+            )),
+            (Some(queue), Some(curated)) => {
+                settle_reread(
+                    handoff,
+                    queue,
+                    curated,
+                    doc_id,
+                    message_sha256,
+                    claimed_at,
+                    job,
+                    nonce,
+                    ledger,
+                    held,
+                )
+                .await
+            }
+            _ => Err(anyhow::anyhow!("no queue to settle it on")),
+        };
+        match result {
+            Ok(how) => entry["done"] = how.word().into(),
+            Err(e) => {
+                entry["why"] = format!("{e:#}")
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+                    .into()
+            }
+        }
+        settled_rereads.push(entry);
+    }
+    serde_json::json!({
+        "schema_version": 1,
+        "nonce": nonce,
+        "created_at": Utc::now().timestamp(),
+        "confirm": confirm,
+        "rereads": settled_rereads,
+        "counts": {"settled": done.len(), "refused": refused.len()},
+        "settled": done,
+        "refused": refused,
+    })
+}
+
 /// The claim file for `job`'s page in a local directory (the hand-off job
 /// downloads the selected pages' claims there before `export`).
 pub fn read_local(dir: &Path, doc_id: &str) -> anyhow::Result<Claim> {

@@ -1688,6 +1688,70 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, bad)
         self.assertEqual(self.calls(), [])
 
+    RETIRE_STUB = (
+        'if [ "$1 $2" = "claim retire-settled" ]; then\n'
+        '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --summary ] && j=$((i + 1)) && echo "{}" > "${!j}"; done\n'
+        'fi'
+    )
+
+    def test_handoff_retire_settled_is_a_dry_run_unless_confirmed(self):
+        # Stale-claim design (13 Dec 2026): the summary goes under the plan's own reports.
+        self.stub(self.RETIRE_STUB)
+        sha, job = "a" * 64, "b" * 64
+        claims = f"sn1_1900-01-01_ed-1_seq-1:{sha}:{job}"
+        r = self.handoff("retire-settled", RETIRE_NONCE="abcdefgh12", BATCH_SCOPE="queue-feed-13",
+                         HANDOFF_RETIRE=claims)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(calls[0].startswith("claim retire-settled "), calls[0])
+        self.assertIn(f"--claim {claims}", calls[0])
+        self.assertNotIn("--confirm", calls[0])
+        self.assertIn("--prefix scheduler/plans/queue-feed-13", calls[1])
+        os.remove(self.log)
+        r = self.handoff("retire-settled", RETIRE_NONCE="abcdefgh12", RETIRE_CONFIRM="1", HANDOFF_RETIRE=claims)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertIn("--confirm", calls[0])
+        self.assertTrue(calls[1].endswith("--prefix scheduler"), calls[1])
+
+    def test_handoff_retire_settled_settles_rereads_only_when_confirmed_with_a_queue(self):
+        # A re-read of a retired claim's page: its sha256 and claimed_at go to the step, which
+        # checks them, records already_imported and deletes the message.
+        self.stub(self.RETIRE_STUB)
+        sha, job, newer = "a" * 64, "b" * 64, "c" * 64
+        claims = f"sn1_1900-01-01_ed-1_seq-1:{sha}:{job}"
+        reread = f"sn1_1900-01-01_ed-1_seq-1:{newer}:2026-12-13T10:00:00.123456Z:{job}"
+        queue = "https://x.queue.core.windows.net"
+        r = self.handoff("retire-settled", RETIRE_NONCE="abcdefgh12", RETIRE_CONFIRM="1", HANDOFF_RETIRE=claims,
+                         HANDOFF_REREAD=reread, QUEUE_URL=queue)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertIn(f"--reread {reread}", calls[0])
+        self.assertIn(f"--queue-url {queue}", calls[0])
+        os.remove(self.log)
+        base = dict(RETIRE_NONCE="abcdefgh12", RETIRE_CONFIRM="1", HANDOFF_RETIRE=claims,
+                    HANDOFF_REREAD=reread, QUEUE_URL=queue)
+        for bad in (dict(RETIRE_CONFIRM=""), dict(QUEUE_URL=""),
+                    dict(HANDOFF_REREAD=f"sn1_1900-01-01_ed-1_seq-1:{newer}:{job}"),
+                    dict(HANDOFF_REREAD=f"sn1_1900-01-01_ed-1_seq-1:{newer}:2026-12-13 10:00:00Z:{job}"),
+                    dict(HANDOFF_REREAD=",".join([reread] * 101))):
+            r = self.handoff("retire-settled", **{**base, **bad})
+            self.assertNotEqual(r.returncode, 0, bad)
+        self.assertEqual(self.calls(), [])
+
+    def test_handoff_retire_settled_refuses_bad_settings(self):
+        sha, job = "a" * 64, "b" * 64
+        base = dict(RETIRE_NONCE="abcdefgh12", HANDOFF_RETIRE=f"sn1_1900-01-01_ed-1_seq-1:{sha}:{job}")
+        for bad in (dict(RETIRE_NONCE="short"), dict(HANDOFF_RETIRE=""),
+                    dict(HANDOFF_RETIRE=f"sn1_1900-01-01_ed-1_seq-1:{sha}"),
+                    dict(HANDOFF_RETIRE=f"../x:{sha}:{job}"), dict(RETIRE_CONFIRM="yes"),
+                    dict(HANDOFF_RETIRE=",".join([f"sn1_1900-01-01_ed-1_seq-1:{sha}:{job}"] * 101)),
+                    dict(BATCH_SCOPE="Bad_Scope")):
+            r = self.handoff("retire-settled", **{**base, **bad})
+            self.assertNotEqual(r.returncode, 0, bad)
+        self.assertEqual(self.calls(), [])
+
     def test_handoff_collect_deletes_the_queue_message_after_the_journal_is_written_back(self):
         job = "a" * 64
         self.stub(

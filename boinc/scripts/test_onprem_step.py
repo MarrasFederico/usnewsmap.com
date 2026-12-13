@@ -837,6 +837,22 @@ class OnpremStep(unittest.TestCase):
                 done = self.run_step(ssh=renew + extra + " --what-if")
                 self.assertNotEqual(done.returncode, 0)
 
+    def test_handoff_retire_settled_takes_its_own_inputs_and_the_runners_scope(self):
+        self.write_handoff_env()
+        step = ("usnm-boinc-step --env prod --target handoff --step retire-settled --var HANDOFF_RETIRE=a_b:" +
+                "d" * 64 + ":" + "e" * 64 + " --var RETIRE_NONCE=abcdefgh12 --var RETIRE_CONFIRM=1 --wait-mins 30")
+        reread = "a_b:" + "f" * 64 + ":2026-12-13T10:00:00.123456Z:" + "e" * 64
+        done = self.run_step(ssh=step + " --var HANDOFF_REREAD=" + reread + " --var PLAN_SCOPE=queue-feed-13 --what-if")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = [line.strip() for line in done.stdout.splitlines()]
+        self.assertIn("HANDOFF_STEP=retire-settled", lines)
+        self.assertIn("HANDOFF_REREAD=" + reread, lines)
+        self.assertIn("BATCH_SCOPE=queue-feed-13", lines)
+        for extra in (" --var BATCH_SCOPE=other", " --var HANDOFF_RENEW=a_b", " --var LOCK_HOLDER=x"):
+            with self.subTest(extra=extra):
+                done = self.run_step(ssh=step + extra + " --what-if")
+                self.assertNotEqual(done.returncode, 0)
+
     def test_handoff_superseding_dead_letter_is_the_operators_only(self):
         # #1417: root on the host may settle a page claimed again after its dead letter; the
         # controller's key may not.
@@ -1180,6 +1196,23 @@ class OnpremStep(unittest.TestCase):
             ("released", "usnm-boinc-handoff.lock", "shared"),
             ("released", "usnm-boinc-handoff.plan-native-feed-9.lock", "exclusive")])
         self.assertEqual({e["plan"] for e in events}, {"native-feed-9"})
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_retire_settled_takes_the_handoff_lock_alone_even_when_scoped(self):
+        # It rewrites claim files another plan's claim step may also rewrite.
+        import shlex
+
+        self.write_handoff_env()
+        Path(self.conf.name, "run").mkdir()
+        script = f'exec {shlex.quote(shutil.which("flock"))} "$@"\n'
+        done, _ = self.run_for_real(
+            "--env", "prod", "--target", "handoff", "--step", "retire-settled", "--wait-mins", "1",
+            "--var", "HANDOFF_RETIRE=a_b:" + "d" * 64 + ":" + "e" * 64, "--var", "RETIRE_NONCE=abcdefgh12",
+            "--var", "PLAN_SCOPE=native-feed-9", flock_script=script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        taken = {(e["lock"], e["mode"]) for e in self.lock_events() if e["phase"] == "acquired"}
+        self.assertIn(("usnm-boinc-handoff.lock", "exclusive"), taken)
+        self.assertFalse([lock for lock, _ in taken if ".plan-" in lock], taken)
 
     @unittest.skipUnless(shutil.which("flock"), "native flock is required")
     def test_plan_scoped_steps_share_the_handoff_lock_and_take_their_plans_own(self):
