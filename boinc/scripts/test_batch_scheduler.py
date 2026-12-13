@@ -5205,7 +5205,24 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.state["renew_tick_at"] = NOW - 10 * 24 * self.HOUR  # a long pause counts as a quarter-lease
         self.assertEqual(self.feed.renew_quota(NOW), batch.RENEW_BATCH)
         self.state["claims"].update({f"x{n}": {"message": "m"} for n in range(2 * 10 ** 6)})
-        self.assertEqual(self.feed.renew_quota(NOW + 600), batch.RENEW_MAX_STEPS * batch.RENEW_BATCH)
+        with mock.patch.object(batch, "log_event") as logged:
+            self.assertEqual(self.feed.renew_quota(NOW + 600), batch.RENEW_MAX_STEPS * batch.RENEW_BATCH)
+        # More held claims than the cap can renew in time: reported, not silent.
+        self.assertEqual(logged.call_args[0][0]["event"], "boinc_batch_renew_quota_capped")
+        self.assertGreater(logged.call_args[0][0]["steps_needed"], batch.RENEW_MAX_STEPS)
+
+    def test_every_held_claim_is_renewed_before_its_lease_ends_over_many_ticks(self):
+        # 3,000 claims all due at once on 36-hour leases, a tick every 20 minutes: each is
+        # renewed before its lease ends.
+        self.held_due(3000)
+        renewed = set()
+        for tick in range(0, 16 * self.HOUR, 20 * 60):
+            self.feed.renew_held({}, NOW + tick)
+            renewed.update(doc for r in self.fake.renewals for doc, _, _ in r)
+            if len(renewed) == 3000:
+                break
+        self.assertEqual(len(renewed), 3000)
+        self.assertLess(tick, 16 * self.HOUR)
 
     def test_a_failed_step_delays_only_its_own_claims(self):
         self.held_due(2500)

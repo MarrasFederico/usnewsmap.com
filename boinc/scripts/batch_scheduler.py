@@ -3139,6 +3139,13 @@ class QueueFeed:
                    if not claim.get("release") and "lease_lost" not in claim)
         ticks = max(1, int((lease / 4) // interval))
         steps = -(-held // (ticks * RENEW_BATCH))
+        if steps > RENEW_MAX_STEPS:
+            # The cap can't cover every held claim before its lease ends: say so each tick, so
+            # the plan's lease_hours is raised or its held claims cut before leases lapse.
+            log_event({"event": "boinc_batch_renew_quota_capped", "schema_version": 1,
+                       "plan": self.config["plan"], "held": held, "steps_needed": steps,
+                       "steps_max": RENEW_MAX_STEPS, "interval_secs": int(interval),
+                       "lease_hours": lease // 3600})
         return RENEW_BATCH * min(max(steps, 1), RENEW_MAX_STEPS)
 
     def renew_step(self, renew, pages, now):
