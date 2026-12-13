@@ -983,10 +983,20 @@ WIDE_STEP_IDS = 500
 # of claiming. A claim step takes 30-40 s for up to STEP_IDS pages (29 Nov), so 600 s is room
 # for about MAX_TICK_PAGES; at 300 s a tick never claimed much past 450, whatever its refill cap.
 CLAIM_SECONDS = 600
-# Held claims whose lease a tick renews at most (#2146): one renew step, so a tick spends about
-# a step on it. A plan holds a few hundred claims at a time; with a lease of a day or more and a
-# tick every few minutes, every due claim is renewed long before its lease runs out.
+# Held claims one renew step takes (#2146): each hand-off renew call is batched at STEP_IDS.
 RENEW_BATCH = STEP_IDS
+# A tick renews as many steps as its plan's held claims need (renew_quota): a claim is due once
+# half its lease has gone, so every held claim must be renewed within that half-lease. With
+# about 115,000 claims on 36-hour leases and one step a tick, about half the leases lapsed
+# (13 Dec 2026). The quota spreads the held claims over the ticks expected in a quarter of the
+# lease, measured from the time between this plan's ticks, so a slow or missed tick still
+# leaves room before any lease ends.
+# The tick interval assumed before a plan has a measured one, and the bounds on a measured one.
+RENEW_DEFAULT_INTERVAL_SECS = 3600
+RENEW_MIN_INTERVAL_SECS = 300
+# Renew steps above which a tick logs that renewal is a large part of it. The quota itself has
+# no cap: every held claim is renewed before its lease ends, however many steps that takes.
+RENEW_LONG_TICK_STEPS = 200
 # A claim whose renewal failed waits this long before it is tried again (#2146), so claims that
 # keep failing can't take every tick's batch and leave the others to run out.
 RENEW_RETRY_SECS = 900
@@ -3086,8 +3096,8 @@ class QueueFeed:
         its lease (its scan is slow to come, the export waits) doesn't come back to the queue for
         another plan to claim. A claim is renewed when its page's journal here (`journals`: page
         -> this plan's current journal) isn't settled, or it has none yet, and more than half
-        of its lease has gone; a claim recorded without its lease is due. At most RENEW_BATCH a
-        tick, those whose lease ends first. A failed renewal is logged and the tick goes on; a
+        of its lease has gone; a claim recorded without its lease is due. At most renew_quota a
+        tick, those whose lease ends first, in steps of RENEW_BATCH. A failed renewal is logged and the tick goes on; a
         claim no longer held is marked `lease_lost` and logged, and nothing is deleted."""
         renew = getattr(self.transport, "renew", None)
         if renew is None:
@@ -3105,9 +3115,42 @@ class QueueFeed:
             if type(start) is int and type(until) is int and now < start + (until - start) / 2:
                 continue
             due.append((until if type(until) is int else -1, page))
+        quota = self.renew_quota(now)
         if not due:
             return
-        pages = [page for _, page in sorted(due)[:RENEW_BATCH]]
+        ordered = [page for _, page in sorted(due)[:quota]]
+        # A failed step only delays its own claims (RENEW_RETRY_SECS): the later steps still run,
+        # so one bad claim can't hold back the renewal of healthy ones.
+        for first in range(0, len(ordered), RENEW_BATCH):
+            self.renew_step(renew, ordered[first:first + RENEW_BATCH], now)
+
+    def renew_quota(self, now):
+        """How many held claims this tick renews at most: the held claims spread over the ticks
+        that fit in a quarter of the lease (renew_held must renew each within the half of its
+        lease left once it is due), at least one step and with no upper cap, in whole
+        steps of RENEW_BATCH. The interval between ticks is measured from the last tick that
+        renewed (`renew_tick_at` in the state), within RENEW_MIN_INTERVAL_SECS and a quarter of
+        the lease; RENEW_DEFAULT_INTERVAL_SECS before there is one."""
+        lease = int(self.config.get("lease_hours") or 24) * 3600
+        last = self.state.get("renew_tick_at")
+        interval = now - last if type(last) in (int, float) and last < now else RENEW_DEFAULT_INTERVAL_SECS
+        interval = min(max(interval, RENEW_MIN_INTERVAL_SECS), lease / 4)
+        self.state["renew_tick_at"] = int(now)
+        held = sum(1 for claim in self.claims.values()
+                   if not claim.get("release") and "lease_lost" not in claim)
+        ticks = max(1, int((lease / 4) // interval))
+        steps = max(1, -(-held // (ticks * RENEW_BATCH)))
+        if steps > RENEW_LONG_TICK_STEPS:
+            # Not capped: a lapsed lease costs more than a long tick. Said each tick, so the
+            # plan's lease_hours can be raised or its held claims cut.
+            log_event({"event": "boinc_batch_renew_quota_large", "schema_version": 1,
+                       "plan": self.config["plan"], "held": held, "steps": steps,
+                       "interval_secs": int(interval), "lease_hours": lease // 3600})
+        return RENEW_BATCH * steps
+
+    def renew_step(self, renew, pages, now):
+        """One renew step of at most RENEW_BATCH claims. A failure marks its claims to wait
+        RENEW_RETRY_SECS and is logged."""
         try:
             summary = renew([(self.claims[page]["doc_id"], self.claims[page]["message"],
                               self.claims[page].get("claimed_at")) for page in pages])

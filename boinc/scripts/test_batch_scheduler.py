@@ -5178,6 +5178,77 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.feed.renew_held({}, NOW)
         self.assertEqual(self.fake.renewals, [[(self.doc(1), message(1)["message_sha256"], None)]])
 
+    def held_due(self, count):
+        self.claim([leased(n, NOW - 20 * self.HOUR, NOW + 16 * self.HOUR) for n in range(1, count + 1)])
+
+    def test_a_tick_renews_enough_steps_for_all_held_claims_within_their_lease(self):
+        # 13 Dec 2026: one step a tick renewed 100 of about 115,000 claims and half the leases
+        # lapsed. 2,500 held on 36-hour leases, one tick an hour assumed: 9 ticks a quarter-lease,
+        # so 3 steps of RENEW_BATCH a tick, each hand-off call at most STEP_IDS.
+        self.held_due(2500)
+        self.feed.renew_held({}, NOW)
+        self.assertEqual([len(r) for r in self.fake.renewals], [batch.RENEW_BATCH] * 3)
+        self.assertTrue(all(len(r) <= batch.STEP_IDS for r in self.fake.renewals))
+        self.assertEqual(self.state["renew_tick_at"], NOW)
+
+    def test_the_quota_follows_the_measured_tick_interval(self):
+        self.held_due(2500)
+        self.assertEqual(self.feed.renew_quota(NOW), 3 * batch.RENEW_BATCH)
+        # Ticks ten minutes apart: 54 a quarter-lease, one step each covers 5,400 claims.
+        self.assertEqual(self.feed.renew_quota(NOW + 600), batch.RENEW_BATCH)
+        # Ticks three hours apart: 3 a quarter-lease, 9 steps.
+        self.assertEqual(self.feed.renew_quota(NOW + 600 + 3 * self.HOUR), 9 * batch.RENEW_BATCH)
+
+    def test_the_quota_is_bounded(self):
+        self.assertEqual(self.feed.renew_quota(NOW), batch.RENEW_BATCH)  # nothing held: one step
+        self.held_due(30)
+        self.state["renew_tick_at"] = NOW - 10 * 24 * self.HOUR  # a long pause counts as a quarter-lease
+        self.assertEqual(self.feed.renew_quota(NOW), batch.RENEW_BATCH)
+        self.state["claims"].update({f"x{n}": {"message": "m"} for n in range(2 * 10 ** 6)})
+        with mock.patch.object(batch, "log_event") as logged:
+            quota = self.feed.renew_quota(NOW + 600)
+        # Sized by the held count, past any cap, and reported as large.
+        self.assertEqual(quota, 371 * batch.RENEW_BATCH)
+        self.assertEqual(logged.call_args[0][0]["event"], "boinc_batch_renew_quota_large")
+
+    def test_a_large_plan_on_short_leases_renews_every_claim_in_time(self):
+        # Copilot's case: 150,000 held, 1-hour leases, a tick every 5 minutes, all due at once.
+        self.config["lease_hours"] = 1
+        self.state["claims"].update({f"x{n}": {"message": "m"} for n in range(150000)})
+        self.state["renew_tick_at"] = NOW - 300
+        with mock.patch.object(batch, "log_event"):
+            quota = self.feed.renew_quota(NOW)
+        ticks = (3600 // 4) // 300  # within a quarter of the lease
+        self.assertGreaterEqual(quota * ticks, 150000)
+
+    def test_every_held_claim_is_renewed_before_its_lease_ends_over_many_ticks(self):
+        # 3,000 claims all due at once on 36-hour leases, a tick every 20 minutes: each is
+        # renewed before its lease ends.
+        self.held_due(3000)
+        renewed = set()
+        for tick in range(0, 16 * self.HOUR, 20 * 60):
+            self.feed.renew_held({}, NOW + tick)
+            renewed.update(doc for r in self.fake.renewals for doc, _, _ in r)
+            if len(renewed) == 3000:
+                break
+        self.assertEqual(len(renewed), 3000)
+        self.assertLess(tick, 16 * self.HOUR)
+
+    def test_a_failed_step_delays_only_its_own_claims(self):
+        self.held_due(2500)
+        renew = self.fake.renew
+
+        def first_fails(claims):
+            if not self.fake.renewals:
+                self.fake.renewals.append(list(claims))
+                raise RuntimeError("renew step failed")
+            return renew(claims)
+        self.fake.renew = first_fails
+        self.feed.renew_held({}, NOW)
+        self.assertEqual(len(self.fake.renewals), 3)  # the later steps still ran
+        failed = [c for c in self.state["claims"].values() if "renew_retry_at" in c]
+        self.assertEqual(len(failed), batch.RENEW_BATCH)
+
     def test_a_legacy_claim_learns_its_claimed_at_on_its_first_renewal(self):
         # Renewed once by its message alone, then as this claim only (#2146 review): another
         # plan's later claim of the same message can't be renewed in its place.
