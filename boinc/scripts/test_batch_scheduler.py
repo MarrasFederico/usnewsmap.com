@@ -5207,11 +5207,18 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.state["claims"].update({f"x{n}": {"message": "m"} for n in range(2 * 10 ** 6)})
         self.assertEqual(self.feed.renew_quota(NOW + 600), batch.RENEW_MAX_STEPS * batch.RENEW_BATCH)
 
-    def test_a_failed_step_stops_the_ticks_renewals(self):
+    def test_a_failed_step_delays_only_its_own_claims(self):
         self.held_due(2500)
-        self.fake.fail = RuntimeError("renew step failed")
+        renew = self.fake.renew
+
+        def first_fails(claims):
+            if not self.fake.renewals:
+                self.fake.renewals.append(list(claims))
+                raise RuntimeError("renew step failed")
+            return renew(claims)
+        self.fake.renew = first_fails
         self.feed.renew_held({}, NOW)
-        self.assertEqual(len(self.fake.renewals), 1)
+        self.assertEqual(len(self.fake.renewals), 3)  # the later steps still ran
         failed = [c for c in self.state["claims"].values() if "renew_retry_at" in c]
         self.assertEqual(len(failed), batch.RENEW_BATCH)
 

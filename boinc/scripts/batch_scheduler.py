@@ -3118,9 +3118,10 @@ class QueueFeed:
         if not due:
             return
         ordered = [page for _, page in sorted(due)[:quota]]
+        # A failed step only delays its own claims (RENEW_RETRY_SECS): the later steps still run,
+        # so one bad claim can't hold back the renewal of healthy ones.
         for first in range(0, len(ordered), RENEW_BATCH):
-            if not self.renew_step(renew, ordered[first:first + RENEW_BATCH], now):
-                return
+            self.renew_step(renew, ordered[first:first + RENEW_BATCH], now)
 
     def renew_quota(self, now):
         """How many held claims this tick renews at most: the held claims spread over the ticks
@@ -3141,8 +3142,8 @@ class QueueFeed:
         return RENEW_BATCH * min(max(steps, 1), RENEW_MAX_STEPS)
 
     def renew_step(self, renew, pages, now):
-        """One renew step of at most RENEW_BATCH claims; False when it failed, so the tick stops
-        renewing and its other claims wait for the next tick."""
+        """One renew step of at most RENEW_BATCH claims. A failure marks its claims to wait
+        RENEW_RETRY_SECS and is logged."""
         try:
             summary = renew([(self.claims[page]["doc_id"], self.claims[page]["message"],
                               self.claims[page].get("claimed_at")) for page in pages])
@@ -3152,7 +3153,7 @@ class QueueFeed:
             self.persist()
             log_event({"event": "boinc_batch_claim_renew_failed", "schema_version": 1,
                        "plan": self.config["plan"], "claims": len(pages), "error": str(error)[:500]})
-            return False
+            return
         by_doc = {self.claims[page]["doc_id"]: page for page in pages}
         renewed, lost = [], []
         for entry in summary.get("renewed") or []:
@@ -3200,7 +3201,6 @@ class QueueFeed:
                    "asked": len(pages), "renewed": len(renewed), "lost": lost,
                    "failed": len(failed) if isinstance(failed, list) else None,
                    **({"error": summary["step_failed"][:500]} if summary.get("step_failed") else {})})
-        return not summary.get("step_failed")
 
     def claimed_elsewhere(self, page, claim, claimed_at):
         """Whether another plan's state (sibling_claimed) holds the claim of `page` with this
