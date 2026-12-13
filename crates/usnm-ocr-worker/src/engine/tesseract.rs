@@ -9,9 +9,10 @@ use async_trait::async_trait;
 use usnm_core::ocr_engine::{Digest, Fields, OcrEngineTag, TagError};
 
 use super::{
-    check_image_ref, image_digest, invalid_output, models_digest, models_from_lock, read_output,
-    route_with_catalog, tail, Engine, EngineError, EngineOutput, Exited, ReadFailed, ReadInfo,
-    RouteFor, Runner, Sandbox, CONTRACT, MAX_ALTO, MAX_TEXT, MODELS_LOCK, ROUTE, ROUTE_VERSION,
+    check_image_ref, column_cut, image_digest, invalid_output, models_digest, models_from_lock,
+    read_output, route_with_catalog, tail, Engine, EngineError, EngineOutput, Exited, ReadFailed,
+    ReadInfo, RouteFor, Runner, Sandbox, CONTRACT, MAX_ALTO, MAX_TEXT, MODELS_LOCK, ROUTE,
+    ROUTE_VERSION,
 };
 
 #[derive(Debug, Clone)]
@@ -26,6 +27,8 @@ pub struct Tesseract {
     pub(super) dpi: u32,
     pub(super) threads: u32,
     pub(super) timeout: Duration,
+    /// Reads each page as column strips (`column_cut`), off by default.
+    pub(super) column_cut: bool,
 }
 
 fn tesseract_id(version: &str) -> String {
@@ -234,7 +237,17 @@ impl Tesseract {
             dpi: opts.dpi,
             threads: opts.threads.max(1),
             timeout: opts.timeout,
+            column_cut: false,
         })
+    }
+
+    /// Reads each page as column strips cut at its gutters, merged back into
+    /// one page (`column_cut`); off, a page is read whole as before.
+    pub fn with_column_cut(self, on: bool) -> Self {
+        Self {
+            column_cut: on,
+            ..self
+        }
     }
 
     fn route(&self, language: &str) -> Option<String> {
@@ -412,14 +425,19 @@ impl Engine for Tesseract {
             Runner::Host(_) => ("host", None),
             Runner::Podman { remote, .. } => ("podman", remote.as_ref().map(|r| r.limits)),
         };
-        serde_json::json!({
+        let mut config = serde_json::json!({
             "runtime": runtime,
             "limits": limits,
             "dpi": self.dpi,
             "psm": self.psm,
             "threads": self.threads,
             "page_timeout_seconds": self.timeout.as_secs_f64(),
-        })
+        });
+        // Only when on, so a default run's config is as before.
+        if self.column_cut {
+            config["column_cut"] = true.into();
+        }
+        config
     }
 
     fn describe(&self, language: &str) -> Option<(String, ReadInfo)> {
@@ -450,17 +468,46 @@ impl Engine for Tesseract {
                     )))
                 })?;
                 let out = self
-                    .read_page(image, &models, &dir.path, level.as_deref())
+                    .read(image, language, &models, &dir.path, level.as_deref())
                     .await;
                 sb.release(dir).await;
                 out
             }
-            None => self.read_page(image, &models, work, None).await,
+            None => self.read(image, language, &models, work, None).await,
         }
     }
 }
 
+/// Whether the column cut reads a page in `language` (ISO 639-3) as strips:
+/// only when it reads left to right, by the same test as
+/// `usnm_alto::split_columns`. The strips are put back left to right, which
+/// would reverse the columns of a right-to-left page (Hebrew, Yiddish).
+fn cuts(language: &str) -> bool {
+    usnm_alto::default_dir(language, None) == usnm_alto::Dir::Ltr
+}
+
 impl Tesseract {
+    /// Reads `image` in `language` with `models` in `work`, whole or as
+    /// column strips. With the column cut on, a page that doesn't read left
+    /// to right is read whole, its options recording `right to left`.
+    async fn read(
+        &self,
+        image: &Path,
+        language: &str,
+        models: &str,
+        work: &Path,
+        level: Option<&str>,
+    ) -> Result<EngineOutput, EngineError> {
+        if !self.column_cut {
+            self.read_page(image, models, work, level).await
+        } else if cuts(language) {
+            self.read_page_cut(image, models, work, level).await
+        } else {
+            let out = self.read_page(image, models, work, level).await?;
+            Ok(cut_options(out, "right to left"))
+        }
+    }
+
     /// Reads `image` with `models` in `work`, labelled `level` under the
     /// engine runtime.
     async fn read_page(
@@ -470,6 +517,20 @@ impl Tesseract {
         work: &Path,
         level: Option<&str>,
     ) -> Result<EngineOutput, EngineError> {
+        self.read_page_by(image, models, work, level, None).await
+    }
+
+    /// [`Self::read_page`] by `deadline` when given: the copy of the scan
+    /// and Tesseract's run share what's left of it. Without one, Tesseract
+    /// gets the whole page timeout, as before the column cut.
+    async fn read_page_by(
+        &self,
+        image: &Path,
+        models: &str,
+        work: &Path,
+        level: Option<&str>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<EngineOutput, EngineError> {
         // Tesseract runs in `work`, on paths relative to it, so the same
         // arguments serve the host binary and a container with `work` as
         // /work. A scan from elsewhere is copied in first.
@@ -478,7 +539,14 @@ impl Tesseract {
             _ => {
                 let ext = image.extension().and_then(|e| e.to_str()).unwrap_or("img");
                 let copy = work.join(format!("input.{ext}"));
-                tokio::fs::copy(image, &copy).await.map_err(|e| {
+                let copied = tokio::fs::copy(image, &copy);
+                let copied = match deadline {
+                    Some(d) => tokio::time::timeout_at(d, copied)
+                        .await
+                        .map_err(|_| self.timed_out())?,
+                    None => copied.await,
+                };
+                copied.map_err(|e| {
                     anyhow::Error::new(crate::worker::ScratchError(format!(
                         "copying the scan into the scratch directory: {e}"
                     )))
@@ -491,18 +559,58 @@ impl Tesseract {
             .and_then(|n| n.to_str())
             .context("scan file name isn't UTF-8")?
             .to_owned();
-        let base = work.join("page");
+        let timeout = match deadline {
+            Some(d) => self.left(d)?,
+            None => self.timeout,
+        };
+        let (text, alto) = self
+            .run_page(&input_name, "page", models, work, level, timeout)
+            .await?;
+        self.output(models, text, alto)
+    }
+
+    /// The read's timeout failure: the page took longer than `self.timeout`.
+    fn timed_out(&self) -> EngineError {
+        ReadFailed::error(
+            "timeout",
+            "engine_timeout",
+            format!("tesseract took over {:?}", self.timeout),
+        )
+        .into()
+    }
+
+    /// What's left until `deadline`, or the timeout failure when nothing is.
+    fn left(&self, deadline: tokio::time::Instant) -> Result<Duration, EngineError> {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            Err(self.timed_out())
+        } else {
+            Ok(left)
+        }
+    }
+
+    /// Runs Tesseract on `input` in `work`, which writes `<base>.txt` and
+    /// `<base>.xml` there, within `timeout`.
+    async fn run_page(
+        &self,
+        input: &str,
+        base: &str,
+        models: &str,
+        work: &Path,
+        level: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(String, Vec<u8>), EngineError> {
         let (mut cmd, mut guard) = self.runner.command(self.threads, Some(work), level);
         // `txt` and `alto` are Tesseract's config files for the two outputs
         // (page.txt, page.xml), written in one pass.
         let child = cmd
-            .args([input_name.as_str(), "page"])
+            .args([input, base])
             .args(["-l", models, "--psm", &self.psm.to_string()])
             .args(["--dpi", &self.dpi.to_string()])
             .args(["txt", "alto"])
             .kill_on_drop(true)
             .output();
-        let out = tokio::time::timeout(self.timeout, child)
+        let out = tokio::time::timeout(timeout, child)
             .await
             .map_err(|_| {
                 ReadFailed::error(
@@ -554,12 +662,23 @@ impl Tesseract {
         };
         // The engine wrote these, so they're read as untrusted (13 §13.4.7):
         // regular files only, no symlinks, size-capped.
+        let base = work.join(base);
         let text = read_output(&base.with_extension("txt"), MAX_TEXT)
             .with_context(|| format!("tesseract wrote no usable text ({})", said()))?;
         let text = String::from_utf8(text)
             .map_err(|_| invalid_output("tesseract's text isn't UTF-8".into()))?;
         let alto = read_output(&base.with_extension("xml"), MAX_ALTO)
             .with_context(|| format!("tesseract wrote no usable ALTO ({})", said()))?;
+        Ok((text, alto))
+    }
+
+    /// The page's output from Tesseract's text and ALTO for it.
+    fn output(
+        &self,
+        models: &str,
+        text: String,
+        alto: Vec<u8>,
+    ) -> Result<EngineOutput, EngineError> {
         Ok(EngineOutput {
             text,
             alto,
@@ -576,6 +695,133 @@ impl Tesseract {
                 .to_string(),
             read: self.read_info(models),
         })
+    }
+
+    /// Reads `image` as column strips ([`column_cut`]): each strip a page of
+    /// its own with the same arguments, the strips' ALTO merged into one
+    /// page. The page timeout holds for the whole read: decoding, cutting,
+    /// writing the strips and reading them, or reading the page whole when
+    /// it falls back. A page with one strip, or a scan the worker can't
+    /// decode, is read whole. The read's options record the cut positions,
+    /// `none` or `not decoded`. The strips' text and ALTO together are held
+    /// to the limits of one page's (`MAX_TEXT`, `MAX_ALTO`).
+    async fn read_page_cut(
+        &self,
+        image: &Path,
+        models: &str,
+        work: &Path,
+        level: Option<&str>,
+    ) -> Result<EngineOutput, EngineError> {
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let bytes = tokio::time::timeout_at(deadline, tokio::fs::read(image))
+            .await
+            .map_err(|_| self.timed_out())?
+            .map_err(|e| {
+                anyhow::Error::new(crate::worker::ScratchError(format!(
+                    "reading the scan for the column cut: {e}"
+                )))
+            })?;
+        // On a timeout the blocking task is left to finish on its own: it
+        // only decodes into memory, which it frees when it ends.
+        let cut = tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || {
+                column_cut::decode_gray(&bytes).map(|g| {
+                    let strips = column_cut::strips(&g);
+                    (g, strips)
+                })
+            }),
+        )
+        .await
+        .map_err(|_| self.timed_out())?
+        .context("the column cut's task")?;
+        let (gray, strips) = match cut {
+            Ok((g, s)) if s.len() > 1 => (g, s),
+            Ok(_) => {
+                let out = self
+                    .read_page_by(image, models, work, level, Some(deadline))
+                    .await?;
+                return Ok(cut_options(out, "none"));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    image = %image.display(),
+                    "column cut: can't decode the scan, reading it whole: {e:#}"
+                );
+                let out = self
+                    .read_page_by(image, models, work, level, Some(deadline))
+                    .await?;
+                return Ok(cut_options(out, "not decoded"));
+            }
+        };
+        let gray = std::sync::Arc::new(gray);
+        let mut texts = Vec::with_capacity(strips.len());
+        let mut altos = Vec::with_capacity(strips.len());
+        let (mut text_bytes, mut alto_bytes) = (0u64, 0u64);
+        for (k, &(x0, x1)) in strips.iter().enumerate() {
+            let base = format!("strip-{k}");
+            let name = format!("{base}.png");
+            let path = work.join(&name);
+            let g = gray.clone();
+            // Encoded in memory, so a task left running after a timeout
+            // writes nothing into the scratch directory.
+            let png = tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || {
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    image::imageops::crop_imm(&*g, x0, 0, x1 - x0, g.height())
+                        .to_image()
+                        .write_to(&mut png, image::ImageFormat::Png)
+                        .map(|()| png.into_inner())
+                }),
+            )
+            .await
+            .map_err(|_| self.timed_out())?
+            .context("the column cut's task")?
+            .context("encoding a column strip")?;
+            if let Err(e) = write_new(&path, &png).await {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(e);
+            }
+            let read = match self.left(deadline) {
+                Ok(left) => self.run_page(&name, &base, models, work, level, left).await,
+                Err(e) => Err(e),
+            };
+            let _ = tokio::fs::remove_file(&path).await;
+            let (text, alto) = read?;
+            text_bytes += text.len() as u64;
+            alto_bytes += alto.len() as u64;
+            if text_bytes > MAX_TEXT {
+                return Err(invalid_output(format!(
+                    "the column strips' text is over {MAX_TEXT} bytes"
+                ))
+                .into());
+            }
+            if alto_bytes > MAX_ALTO {
+                return Err(invalid_output(format!(
+                    "the column strips' ALTO is over {MAX_ALTO} bytes"
+                ))
+                .into());
+            }
+            texts.push(text);
+            altos.push((x0, alto));
+        }
+        let limits = usnm_alto::Limits {
+            max_bytes: MAX_ALTO as usize,
+            ..usnm_alto::Limits::default()
+        };
+        let alto = column_cut::merge_alto(&altos, gray.width(), &limits)
+            .map_err(|e| invalid_output(format!("merging the column strips' ALTO: {e:#}")))?;
+        drop(altos);
+        let text = column_cut::merge_text(&texts);
+        if text.len() as u64 > MAX_TEXT {
+            return Err(invalid_output(format!(
+                "the column strips' text is over {MAX_TEXT} bytes"
+            ))
+            .into());
+        }
+        let out = self.output(models, text, alto)?;
+        Ok(cut_options(out, &column_cut::describe(&strips)))
     }
 
     /// The runs record's engine fields for a read with `profile`: the
@@ -598,6 +844,55 @@ impl Tesseract {
             ..ReadInfo::local("tesseract")
         }
     }
+}
+
+/// Writes `bytes` to a new file at `path`. The engine can write to the
+/// scratch directory, so the file must not be there yet: an exclusive create
+/// (`O_CREAT | O_EXCL`) fails on any name already present, a symlink
+/// included, instead of following it.
+async fn write_new(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+    use tokio::io::AsyncWriteExt;
+    let open = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await;
+    let mut file = match open {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(invalid_output(format!(
+                "{} is already in the scratch directory",
+                path.display()
+            ))
+            .into())
+        }
+        Err(e) => {
+            return Err(anyhow::Error::new(crate::worker::ScratchError(format!(
+                "creating a column strip in the scratch directory: {e}"
+            )))
+            .into())
+        }
+    };
+    let written = async {
+        file.write_all(bytes).await?;
+        file.flush().await
+    }
+    .await;
+    written.map_err(|e| {
+        anyhow::Error::new(crate::worker::ScratchError(format!(
+            "writing a column strip into the scratch directory: {e}"
+        )))
+        .into()
+    })
+}
+
+/// `out` with the column cut (`cut`) in its read's options.
+fn cut_options(mut out: EngineOutput, cut: &str) -> EngineOutput {
+    let mut options: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&out.read.options_json).unwrap_or_default();
+    options.insert("column_cut".into(), cut.into());
+    out.read.options_json = serde_json::Value::Object(options).to_string();
+    out
 }
 
 #[cfg(test)]
@@ -651,6 +946,42 @@ mod line_tests {
         assert!(parse_line_tsv("not a tsv", 1).is_err());
         assert!(parse_line_tsv(&format!("{HEADER}\n5\t1\t1"), 1).is_err());
         assert_eq!(parse_line_tsv(HEADER, 2).unwrap().len(), 2);
+    }
+
+    /// Right-to-left languages are never cut, as `split_columns` never
+    /// repairs them; left-to-right ones are.
+    #[test]
+    fn only_left_to_right_pages_are_cut() {
+        for rtl in ["heb", "yid"] {
+            assert!(!cuts(rtl), "{rtl}");
+            assert_ne!(usnm_alto::default_dir(rtl, None), usnm_alto::Dir::Ltr);
+        }
+        for ltr in ["eng", "deu", "chr", "haw"] {
+            assert!(cuts(ltr), "{ltr}");
+        }
+    }
+
+    /// A strip is written to a new file only: a name the engine already put
+    /// in scratch, a symlink to a file outside it included, is refused and
+    /// the file it points to is left as it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_strip_is_never_written_through_a_planted_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("keep.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = dir.path().join("strip-1.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_new(&link, b"png").await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        let dangling = dir.path().join("strip-2.png");
+        std::os::unix::fs::symlink(outside.path().join("new.txt"), &dangling).unwrap();
+        assert!(write_new(&dangling, b"png").await.is_err());
+        assert!(!outside.path().join("new.txt").exists());
+        let fresh = dir.path().join("strip-0.png");
+        write_new(&fresh, b"png").await.unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"png");
     }
 
     /// The host's Tesseract, when it has one with `eng`: a list of crops is read in one run,
