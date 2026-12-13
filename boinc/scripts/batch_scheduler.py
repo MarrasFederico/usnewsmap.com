@@ -994,8 +994,9 @@ RENEW_BATCH = STEP_IDS
 # The tick interval assumed before a plan has a measured one, and the bounds on a measured one.
 RENEW_DEFAULT_INTERVAL_SECS = 3600
 RENEW_MIN_INTERVAL_SECS = 300
-# The most renew steps one tick runs: 200 steps of STEP_IDS is 20,000 claims.
-RENEW_MAX_STEPS = 200
+# Renew steps above which a tick logs that renewal is a large part of it. The quota itself has
+# no cap: every held claim is renewed before its lease ends, however many steps that takes.
+RENEW_LONG_TICK_STEPS = 200
 # A claim whose renewal failed waits this long before it is tried again (#2146), so claims that
 # keep failing can't take every tick's batch and leave the others to run out.
 RENEW_RETRY_SECS = 900
@@ -3126,7 +3127,7 @@ class QueueFeed:
     def renew_quota(self, now):
         """How many held claims this tick renews at most: the held claims spread over the ticks
         that fit in a quarter of the lease (renew_held must renew each within the half of its
-        lease left once it is due), at least one step and at most RENEW_MAX_STEPS, in whole
+        lease left once it is due), at least one step and with no upper cap, in whole
         steps of RENEW_BATCH. The interval between ticks is measured from the last tick that
         renewed (`renew_tick_at` in the state), within RENEW_MIN_INTERVAL_SECS and a quarter of
         the lease; RENEW_DEFAULT_INTERVAL_SECS before there is one."""
@@ -3138,15 +3139,14 @@ class QueueFeed:
         held = sum(1 for claim in self.claims.values()
                    if not claim.get("release") and "lease_lost" not in claim)
         ticks = max(1, int((lease / 4) // interval))
-        steps = -(-held // (ticks * RENEW_BATCH))
-        if steps > RENEW_MAX_STEPS:
-            # The cap can't cover every held claim before its lease ends: say so each tick, so
-            # the plan's lease_hours is raised or its held claims cut before leases lapse.
-            log_event({"event": "boinc_batch_renew_quota_capped", "schema_version": 1,
-                       "plan": self.config["plan"], "held": held, "steps_needed": steps,
-                       "steps_max": RENEW_MAX_STEPS, "interval_secs": int(interval),
-                       "lease_hours": lease // 3600})
-        return RENEW_BATCH * min(max(steps, 1), RENEW_MAX_STEPS)
+        steps = max(1, -(-held // (ticks * RENEW_BATCH)))
+        if steps > RENEW_LONG_TICK_STEPS:
+            # Not capped: a lapsed lease costs more than a long tick. Said each tick, so the
+            # plan's lease_hours can be raised or its held claims cut.
+            log_event({"event": "boinc_batch_renew_quota_large", "schema_version": 1,
+                       "plan": self.config["plan"], "held": held, "steps": steps,
+                       "interval_secs": int(interval), "lease_hours": lease // 3600})
+        return RENEW_BATCH * steps
 
     def renew_step(self, renew, pages, now):
         """One renew step of at most RENEW_BATCH claims. A failure marks its claims to wait

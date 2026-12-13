@@ -5206,10 +5206,20 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.assertEqual(self.feed.renew_quota(NOW), batch.RENEW_BATCH)
         self.state["claims"].update({f"x{n}": {"message": "m"} for n in range(2 * 10 ** 6)})
         with mock.patch.object(batch, "log_event") as logged:
-            self.assertEqual(self.feed.renew_quota(NOW + 600), batch.RENEW_MAX_STEPS * batch.RENEW_BATCH)
-        # More held claims than the cap can renew in time: reported, not silent.
-        self.assertEqual(logged.call_args[0][0]["event"], "boinc_batch_renew_quota_capped")
-        self.assertGreater(logged.call_args[0][0]["steps_needed"], batch.RENEW_MAX_STEPS)
+            quota = self.feed.renew_quota(NOW + 600)
+        # Sized by the held count, past any cap, and reported as large.
+        self.assertEqual(quota, 371 * batch.RENEW_BATCH)
+        self.assertEqual(logged.call_args[0][0]["event"], "boinc_batch_renew_quota_large")
+
+    def test_a_large_plan_on_short_leases_renews_every_claim_in_time(self):
+        # Copilot's case: 150,000 held, 1-hour leases, a tick every 5 minutes, all due at once.
+        self.config["lease_hours"] = 1
+        self.state["claims"].update({f"x{n}": {"message": "m"} for n in range(150000)})
+        self.state["renew_tick_at"] = NOW - 300
+        with mock.patch.object(batch, "log_event"):
+            quota = self.feed.renew_quota(NOW)
+        ticks = (3600 // 4) // 300  # within a quarter of the lease
+        self.assertGreaterEqual(quota * ticks, 150000)
 
     def test_every_held_claim_is_renewed_before_its_lease_ends_over_many_ticks(self):
         # 3,000 claims all due at once on 36-hour leases, a tick every 20 minutes: each is
