@@ -12,7 +12,7 @@ use usnm_state::state::{Curated, RunBatch, State};
 use usnm_store::queue::{LocalQueue, Queue, BULK};
 use usnm_store::ObjectStore;
 
-use super::ledger::{self, Outcome, Queued, DEAD_LETTERED, IMPORTED, NOT_SENT};
+use super::ledger::{self, Ledger, Outcome, Queued, DEAD_LETTERED, IMPORTED, NOT_SENT, WITHDRAWN};
 use super::seed::{self, Options, SeedReport};
 use super::supersession;
 use super::sync;
@@ -2230,4 +2230,233 @@ async fn a_held_page_claimed_late_is_still_discounted() {
     assert_eq!(r.settled_hidden, 3);
     assert_eq!(r.queue_ready, 0);
     assert!(r.refill);
+}
+
+#[tokio::test]
+async fn withdrawn_pages_still_queued_do_not_hold_back_a_refill() {
+    use super::enqueue::{withdraw, WithdrawOptions};
+    let fx = fixture().await;
+    assert_eq!(fx.seed(&plan(5)).await.unwrap().queued, 5);
+    // The five messages stay on the queue: above the threshold, no refill.
+    let opts = Options {
+        refill_below: 2,
+        ..plan(50)
+    };
+    let before = fx.seed(&opts).await.unwrap();
+    assert_eq!(before.queue_ready, 5);
+    assert!(!before.refill);
+    let w = WithdrawOptions {
+        plan: "bulk-1".into(),
+        dry_run: false,
+    };
+    let r = withdraw(&fx.state, fx.curated.as_ref(), None, &w)
+        .await
+        .unwrap();
+    assert_eq!(r.withdrawn.values().sum::<usize>(), 5);
+    // Withdrawal wrote only the ledger: the messages are still there, but
+    // they no longer count against the threshold and the plan refills.
+    let r = fx.seed(&opts).await.unwrap();
+    assert_eq!(r.withdrawn_queued, 5);
+    assert_eq!(r.queue_ready, 0);
+    assert!(r.refill);
+    assert!(r.queued > 0);
+    assert_eq!(fx.drain().await.len() as u64, 5 + r.queued);
+}
+
+#[tokio::test]
+async fn a_withdrawn_plan_frees_the_window_and_its_pages_go_to_another_plan() {
+    use super::enqueue::{withdraw, WithdrawOptions};
+    use std::collections::HashSet;
+    let fx = fixture().await;
+    assert_eq!(fx.seed(&plan(5)).await.unwrap().queued, 5);
+    let first: HashSet<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    assert_eq!(first.len(), 5);
+
+    // A dry run counts the pages and writes nothing.
+    let mut opts = WithdrawOptions {
+        plan: "bulk-1".into(),
+        dry_run: true,
+    };
+    let r = withdraw(&fx.state, fx.curated.as_ref(), None, &opts)
+        .await
+        .unwrap();
+    assert_eq!(r.withdrawn.get("deu"), Some(&5));
+    assert_eq!(r.ledger, None);
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    assert_eq!(l.outstanding_count(), 5);
+
+    // Another plan's name withdraws nothing.
+    opts.dry_run = false;
+    opts.plan = "bulk-9".into();
+    let r = withdraw(&fx.state, fx.curated.as_ref(), None, &opts)
+        .await
+        .unwrap();
+    assert!(r.withdrawn.is_empty() && r.ledger.is_none());
+
+    opts.plan = "bulk-1".into();
+    let r = withdraw(&fx.state, fx.curated.as_ref(), None, &opts)
+        .await
+        .unwrap();
+    assert_eq!(r.withdrawn.values().sum::<usize>(), 5);
+    assert!(r.ledger.is_some());
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    assert_eq!(l.outstanding_count(), 0);
+    assert!(first
+        .iter()
+        .all(|d| l.withdrawn_from(d) == Some("bulk-1") && l.outcomes[d].outcome == WITHDRAWN));
+
+    // A second run finds them already withdrawn.
+    let r = withdraw(&fx.state, fx.curated.as_ref(), None, &opts)
+        .await
+        .unwrap();
+    assert!(r.withdrawn.is_empty());
+    assert_eq!(r.kept.get("withdrawn"), Some(&5));
+
+    // The plan's window is free, and it never sends the withdrawn pages again.
+    let r = fx.seed(&plan(50)).await.unwrap();
+    assert_eq!(r.in_flight, 0);
+    assert_eq!(r.withdrawn_queued, 5);
+    assert!(r.queued > 0);
+    assert!(r.requeued.is_empty());
+    let again: HashSet<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    assert!(again.is_disjoint(&first));
+
+    // Another plan may queue them.
+    let other = Options {
+        plan: "bulk-2".into(),
+        window: 50,
+        ..Options::default()
+    };
+    fx.seed(&other).await.unwrap();
+    let theirs: HashSet<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    assert!(first.is_subset(&theirs));
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    assert!(first
+        .iter()
+        .all(|d| l.withdrawn_from(d).is_none()
+            && l.outstanding(d).is_some_and(|q| q.plan == "bulk-2")));
+}
+
+fn withdrawn_outcome(doc_id: &str, plan: &str, at: DateTime<Utc>) -> Outcome {
+    Outcome {
+        doc_id: doc_id.into(),
+        outcome: WITHDRAWN.into(),
+        cause: None,
+        kind: None,
+        source: plan.into(),
+        at,
+        run: "r".into(),
+        message_sha256: None,
+    }
+}
+
+#[test]
+fn a_plan_never_resends_a_page_withdrawn_from_it_even_after_another_plan_had_it() {
+    let t = Utc::now() - chrono::Duration::hours(10);
+    let h = chrono::Duration::hours(1);
+    let d = "sn1_1890-05-03_ed-1_seq-1";
+    let mut l = Ledger::default();
+    // Queued and withdrawn under bulk-1, then under bulk-2.
+    l.add_queued(mine(d, 1, t));
+    l.add_outcome(withdrawn_outcome(d, "bulk-1", t + h));
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-1"), Some("withdrawn"));
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-2"), None);
+    l.add_queued(Queued {
+        plan: "bulk-2".into(),
+        ..mine(d, 1, t + h * 2)
+    });
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-3"), Some("outstanding"));
+    l.add_outcome(withdrawn_outcome(d, "bulk-2", t + h * 3));
+    assert_eq!(l.withdrawn_from(d), Some("bulk-2"));
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-1"), Some("withdrawn"));
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-2"), Some("withdrawn"));
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-3"), None);
+}
+
+#[test]
+fn a_unit_with_a_page_withdrawn_from_another_plan_is_reopened() {
+    let t = Utc::now() - chrono::Duration::hours(10);
+    let h = chrono::Duration::hours(1);
+    let d = "sn1_1890-05-03_ed-1_seq-1";
+    let unit = "sn1".to_owned();
+    let mut l = Ledger::default();
+    // Queued from a batch whose copy the seeder passes over as a duplicate:
+    // the finished unit to reopen is the title's unit in another batch.
+    l.add_queued(Queued {
+        batch: "zz_dup".into(),
+        ..mine(d, 1, t)
+    });
+    // Outstanding under bulk-1: bulk-2 skips the page and may list the unit as finished.
+    assert!(seed::reopened_units(&l, "bulk-2").is_empty());
+    l.add_outcome(withdrawn_outcome(d, "bulk-1", t + h));
+    // After the withdrawal bulk-2 goes through the unit again; bulk-1 does not.
+    let reopened = seed::reopened_units(&l, "bulk-2");
+    assert_eq!(reopened.get(&unit), Some(&(t + h)));
+    assert!(seed::reopened_units(&l, "bulk-1").is_empty());
+    // The finished unit in the other batch is gone through once: a pass
+    // recorded for this withdrawal closes it until the title has a newer one.
+    let finished = seed::DoneUnit {
+        batch: "aa_ger".into(),
+        batch_version: 1,
+        lccn: unit.clone(),
+    };
+    let mut passes = std::collections::HashMap::new();
+    assert!(seed::reopens(&reopened, &passes, &finished));
+    passes.insert(finished.clone(), t + h);
+    assert!(!seed::reopens(&reopened, &passes, &finished));
+    passes.insert(finished.clone(), t);
+    assert!(seed::reopens(&reopened, &passes, &finished));
+    // Once bulk-2 has queued the page the unit is no longer reopened.
+    l.add_queued(Queued {
+        plan: "bulk-2".into(),
+        batch: "aa_ger".into(),
+        ..mine(d, 1, t + h * 2)
+    });
+    assert!(seed::reopened_units(&l, "bulk-2").is_empty());
+}
+
+#[tokio::test]
+async fn withdraw_keeps_pages_the_controller_has_settled() {
+    use super::enqueue::{withdraw, WithdrawOptions};
+    let fx = fixture().await;
+    assert_eq!(fx.seed(&plan(5)).await.unwrap().queued, 5);
+    let docs: Vec<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    let handoff = handoff_with(&fx, "bulk-1", &docs[..2]).await;
+    let opts = WithdrawOptions {
+        plan: "bulk-1".into(),
+        dry_run: false,
+    };
+    let r = withdraw(
+        &fx.state,
+        fx.curated.as_ref(),
+        Some(handoff.as_ref()),
+        &opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.withdrawn.values().sum::<usize>(), 3);
+    assert_eq!(r.kept.get("controller_settled"), Some(&2));
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    assert!(docs[..2].iter().all(|d| l.outstanding(d).is_some()));
+    assert!(docs[2..].iter().all(|d| l.withdrawn_from(d).is_some()));
 }

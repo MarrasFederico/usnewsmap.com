@@ -29,7 +29,7 @@ use usnm_state::state::{RunBatch, State};
 use usnm_store::queue::{Queue, BULK, PRIORITY};
 use usnm_store::ObjectStore;
 
-use super::ledger::{self, Ledger, Queued, DEAD_LETTERED};
+use super::ledger::{self, Ledger, Queued, DEAD_LETTERED, WITHDRAWN};
 use super::scan_gate::{self, ScanGate};
 use super::{run_id, ROOT};
 use crate::ocr_damage::{self, StoredScore};
@@ -1021,6 +1021,121 @@ impl std::fmt::Display for SuccessfulSends {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} messages successfully sent before failure", self.0)
     }
+}
+
+/// `ocr-withdraw`'s options.
+#[derive(Debug, Clone)]
+pub struct WithdrawOptions {
+    /// The seed plan whose outstanding pages are withdrawn.
+    pub plan: String,
+    pub dry_run: bool,
+}
+
+/// What `ocr-withdraw` did, or would do.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct WithdrawReport {
+    /// Outstanding bulk pages of the plan, by language.
+    pub withdrawn: BTreeMap<String, usize>,
+    /// The plan's pages left alone, by why.
+    pub kept: BTreeMap<String, usize>,
+    pub ledger: Option<String>,
+}
+
+/// Withdraw a seed plan: record every outstanding bulk page it queued as
+/// `withdrawn`. Only the ledger is written. A withdrawn page stops counting
+/// against the seeder's window at once, the seeder does not send it again
+/// under this plan, and another plan may queue it. Its queue message stays
+/// until a receiver reads it, finds no outstanding row and deletes it.
+///
+/// A page on the controller's held-pages lists (`handoff`) is kept as
+/// `controller_settled`, and unreadable lists stop the run. The ledger does
+/// not record pages a receiver has taken but not settled, so run this only
+/// for a plan no receiver is claiming. A result that comes back later for a
+/// withdrawn page is not imported: `ocr-sync` finds no outstanding row and
+/// quarantines the part as `not_requested`. Withdrawing an unsettled claim
+/// does not keep its result.
+pub async fn withdraw(
+    state: &State,
+    curated: &dyn ObjectStore,
+    handoff: Option<&dyn ObjectStore>,
+    opts: &WithdrawOptions,
+) -> anyhow::Result<WithdrawReport> {
+    let owner = usnm_state::owner_id();
+    let lease = take(state, &owner, opts.dry_run).await?;
+    let result = withdraw_locked(curated, handoff, opts, lease.as_ref()).await;
+    release(state, &owner, lease, result).await
+}
+
+async fn withdraw_locked(
+    curated: &dyn ObjectStore,
+    handoff: Option<&dyn ObjectStore>,
+    opts: &WithdrawOptions,
+    lease: Option<&Lease>,
+) -> anyhow::Result<WithdrawReport> {
+    if !usnm_store::is_safe_segment(&opts.plan) {
+        bail!("--seed-plan must be letters, digits, `.`, `_` or `-`");
+    }
+    // A page the controller has settled is its own: the result is on its
+    // way, so the page is kept. Lists that can't be read stop the run.
+    let settled = crate::seed::Settled::load(handoff).await;
+    if matches!(settled, crate::seed::Settled::Unreadable) {
+        bail!("the controller's held-pages lists are unreadable; nothing withdrawn");
+    }
+    let ledger: Ledger = ledger::load(curated).await?;
+    let now = Utc::now();
+    let run = run_id(now);
+    let mut report = WithdrawReport::default();
+    let mut rows = Vec::new();
+    let mut mine: Vec<&Queued> = ledger
+        .queued
+        .values()
+        .filter(|q| q.plan == opts.plan)
+        .collect();
+    mine.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+    for q in mine {
+        let why = if q.reason != Reason::Bulk.as_str() {
+            Some("not_bulk")
+        } else if ledger.outstanding(&q.doc_id).is_some() {
+            settled.has(&q.doc_id).then_some("controller_settled")
+        } else if ledger.imported(&q.doc_id) {
+            Some("imported")
+        } else if ledger.withdrawn_from(&q.doc_id).is_some() {
+            Some("withdrawn")
+        } else {
+            Some("ended")
+        };
+        if let Some(why) = why {
+            *report.kept.entry(why.to_owned()).or_default() += 1;
+            continue;
+        }
+        *report.withdrawn.entry(q.language.clone()).or_default() += 1;
+        rows.push(Outcome {
+            doc_id: q.doc_id.clone(),
+            outcome: WITHDRAWN.to_owned(),
+            cause: None,
+            kind: None,
+            source: opts.plan.clone(),
+            at: ledger.next_event_time(&q.doc_id, now)?,
+            run: run.clone(),
+            message_sha256: None,
+        });
+    }
+    if !opts.dry_run {
+        if let Some(lease) = lease {
+            lease.check()?;
+        }
+        report.ledger = ledger::write_outcomes(curated, &rows, now, &run).await?;
+    }
+    tracing::info!(
+        plan = opts.plan,
+        dry_run = opts.dry_run,
+        pages = rows.len(),
+        withdrawn = ?report.withdrawn,
+        kept = ?report.kept,
+        ledger = ?report.ledger,
+        "ocr-withdraw"
+    );
+    Ok(report)
 }
 
 /// `ocr-requeue`'s options.

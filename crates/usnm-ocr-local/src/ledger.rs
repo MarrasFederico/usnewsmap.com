@@ -69,6 +69,10 @@ pub const ALREADY_IMPORTED: &str = "already_imported";
 pub const NOT_SENT: &str = "not_sent";
 /// The dead-letter cause for a page no node could route.
 pub const UNROUTABLE: &str = "unroutable";
+/// An operator took the page's plan out of the queue (`ocr-withdraw`). The
+/// row's `source` is the plan. The page is not sent again under that plan,
+/// and any other plan may queue it.
+pub const WITHDRAWN: &str = "withdrawn";
 
 /// What became of a queued page.
 #[derive(Debug, Clone, PartialEq)]
@@ -357,6 +361,9 @@ pub struct Ledger {
     pub user_requests_by_day: HashMap<chrono::NaiveDate, HashSet<(String, String)>>,
     /// Request queue attempts explicitly known not to have been sent.
     pub not_sent_attempts: HashSet<(String, String)>,
+    /// Every (page, plan) a `withdrawn` outcome names, whatever happened to
+    /// the page since: a plan never sends a page withdrawn from it again.
+    pub withdrawn_plans: HashSet<(String, String)>,
 }
 
 impl Ledger {
@@ -450,6 +457,10 @@ impl Ledger {
         if o.outcome == IMPORTED {
             self.imported_pages.insert(o.doc_id.clone());
         }
+        if o.outcome == WITHDRAWN {
+            self.withdrawn_plans
+                .insert((o.doc_id.clone(), o.source.clone()));
+        }
         if o.outcome == DEAD_LETTERED && o.cause.as_deref() == Some(UNROUTABLE) {
             self.unroutable
                 .entry(o.doc_id.clone())
@@ -475,6 +486,21 @@ impl Ledger {
             }
             Some(_) => None,
         }
+    }
+
+    /// The plan the page was withdrawn from, while that is its latest state.
+    pub fn withdrawn_from(&self, doc_id: &str) -> Option<&str> {
+        let q = self.queued.get(doc_id)?;
+        self.outcomes
+            .get(doc_id)
+            .filter(|o| o.outcome == WITHDRAWN && o.at >= q.queued_at)
+            .map(|_| q.plan.as_str())
+    }
+
+    /// Whether the page was ever withdrawn from `plan`.
+    pub fn ever_withdrawn_from(&self, doc_id: &str, plan: &str) -> bool {
+        self.withdrawn_plans
+            .contains(&(doc_id.to_owned(), plan.to_owned()))
     }
 
     /// Whether the page's latest attempt ended in a `permanent` dead letter.

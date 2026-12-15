@@ -398,6 +398,50 @@ pub(crate) struct OcrEnqueueArgs {
     dry_run: bool,
 }
 
+/// Withdraw a seed plan: record its outstanding bulk pages as `withdrawn`
+/// in the ledger, so they leave the seeder's window and are not sent again
+/// under that plan. Queue messages are not touched: a receiver deletes each
+/// one when it reads it. Run it only for a plan no receiver is claiming.
+#[derive(Args)]
+pub(crate) struct OcrWithdrawArgs {
+    /// The plan name the pages were seeded under.
+    #[arg(long)]
+    seed_plan: String,
+    /// The BOINC controller's hand-off state, read only for its held-pages
+    /// lists: a page the controller has settled is kept. Unset: no page is
+    /// treated as settled.
+    #[arg(long, env = "USNM_OCR_HANDOFF_URL")]
+    handoff_url: Option<String>,
+    /// Count the pages and write nothing.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+pub(crate) async fn ocr_withdraw_command(
+    cli: &Cli,
+    state: State,
+    args: &OcrWithdrawArgs,
+) -> anyhow::Result<Option<Published>> {
+    let opts = usnm_ocr_local::enqueue::WithdrawOptions {
+        plan: args.seed_plan.clone(),
+        dry_run: args.dry_run,
+    };
+    let handoff = args
+        .handoff_url
+        .as_deref()
+        .map(usnm_store::open)
+        .transpose()?;
+    let report = usnm_ocr_local::enqueue::withdraw(
+        &state,
+        usnm_store::open(&cli.stores.curated)?.as_ref(),
+        handoff.as_deref(),
+        &opts,
+    )
+    .await?;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(None)
+}
+
 /// Queue dead-lettered pages again by their cause and kind (12 §12.5
 /// Step 8), from the dead letters `ocr-sync` drained into `ocr-local`.
 #[derive(Args)]
