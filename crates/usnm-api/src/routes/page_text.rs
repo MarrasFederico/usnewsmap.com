@@ -431,6 +431,10 @@ struct LineOut {
     #[serde(rename = "box")]
     rect: [u32; 4],
     words: Vec<WordOut>,
+    /// The hyphen ALTO puts after the line's last word when that word runs
+    /// on to the next line (its `HYP`), as printed; absent when it doesn't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hyphen: Option<String>,
     /// Whose reading the line is.
     source: &'static str,
 }
@@ -460,8 +464,11 @@ pub async fn page_words(
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let r = resolve(&state, &raw, uri.query().unwrap_or("")).await?;
-    let provenance = r.provenance();
-    let etag = r.etag.clone();
+    let etag = words_etag(&r.etag);
+    let provenance = Provenance {
+        etag: etag.clone(),
+        ..r.provenance()
+    };
     // Built, or found in the cache, before a 304: a file the checks refuse
     // is its 404 or 422 whatever the request's condition.
     let body = words_body(&state, r).await?;
@@ -475,6 +482,68 @@ pub async fn page_words(
         with_type(body.as_ref().clone(), "application/json"),
         &provenance,
     ))
+}
+
+/// A page's text as the release holds it, for the site's `/page/<doc_id>`
+/// view: its lines in reading order, whose text it is (`ours` or `loc`), and
+/// for our text the batch the release took the page from, which says whose
+/// scan it is. Built from the words response, so it shares its cache.
+pub(crate) struct PlainText {
+    pub(crate) lines: Vec<String>,
+    pub(crate) kind: String,
+    pub(crate) batch: Option<String>,
+}
+
+pub(crate) async fn plain_text(state: &Arc<AppState>, raw_id: &str) -> Result<PlainText, ApiError> {
+    let r = resolve(state, raw_id, "").await?;
+    let batch = r.batch.clone();
+    let body = words_body(state, r).await?;
+    let words: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|e| ApiError::Backend(e.to_string()))?;
+    let lines = words["lines"]
+        .as_array()
+        .map(|lines| {
+            lines
+                .iter()
+                .map(line_text)
+                .filter(|line| !line.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(PlainText {
+        lines,
+        kind: words["source"]["kind"].as_str().unwrap_or("loc").to_owned(),
+        batch,
+    })
+}
+
+/// The words response's validator: the file's, marked with the response's
+/// format revision, so a change in what the response holds (2: the line-end
+/// `hyphen`) makes a client's copy stale though the file is the same.
+const WORDS_FORMAT: u32 = 2;
+
+fn words_etag(file_etag: &str) -> String {
+    let inner = file_etag.trim_matches('"');
+    format!("\"w{WORDS_FORMAT}.{inner}\"")
+}
+
+/// One line of a words response as text. ALTO keeps a line-end hyphen apart
+/// from the word it breaks; it goes back on the end, so the running text can
+/// join the word.
+fn line_text(line: &serde_json::Value) -> String {
+    let mut text = line["words"]
+        .as_array()
+        .map(|w| {
+            w.iter()
+                .filter_map(|w| w["t"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    if line["hyphen"].is_string() {
+        text.push('-');
+    }
+    text
 }
 
 /// The words response of a resolved page, from the response cache or built.
@@ -583,6 +652,7 @@ fn build(
                         .map(|c| (c.clamp(0.0, 1.0) * 1000.0).round() / 1000.0),
                 })
                 .collect(),
+            hyphen: line.hyphen.clone(),
             source: match whose {
                 Whose::Ours => "ours",
                 Whose::Loc => "loc",
@@ -666,6 +736,25 @@ mod tests {
         }
         let odd = loc("<Description><MeasurementUnit>furlong</MeasurementUnit></Description>");
         assert!(matches!(odd, Err(ApiError::NotFound(_))));
+    }
+
+    #[test]
+    fn a_line_end_hyphen_comes_back_on_the_lines_text() {
+        let body = words_of(
+            "<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v2#\"><Layout>\
+             <Page WIDTH=\"2400\" HEIGHT=\"3600\"><PrintSpace><TextBlock>\
+             <TextLine><String HPOS=\"10\" VPOS=\"10\" WIDTH=\"100\" HEIGHT=\"20\" \
+             CONTENT=\"govern\"/><HYP CONTENT=\"-\"/></TextLine>\
+             <TextLine><String HPOS=\"10\" VPOS=\"40\" WIDTH=\"100\" HEIGHT=\"20\" \
+             CONTENT=\"ment\"/></TextLine>\
+             </TextBlock></PrintSpace></Page></Layout></alto>",
+        )
+        .unwrap();
+        let lines = body["lines"].as_array().unwrap();
+        assert_eq!(lines[0]["hyphen"], "-");
+        assert!(lines[1].get("hyphen").is_none());
+        let text: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(text, ["govern-", "ment"]);
     }
 
     #[test]
