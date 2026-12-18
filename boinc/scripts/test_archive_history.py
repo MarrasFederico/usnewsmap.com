@@ -1122,6 +1122,35 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("holds batch 0001's receipt", errors[-1]["error"])
 
+    def test_a_job_whose_page_was_freed_archives_without_it(self):
+        # handoff_retention.py prune-job-pages frees `page` and keeps the journals (#2508).
+        (self.handoff / "jobs" / job_id(1) / "page").unlink()
+        code, receipt, _ = run(self.argv("--apply", "--confirm-controller-paused"))
+        self.assertEqual(code, 0, receipt)
+        archived = self.batch / "bridge/jobs" / job_id(1)
+        self.assertEqual(sorted(path.name for path in archived.iterdir()), ["record.json", "request.json"])
+        self.assertTrue((self.batch / "bridge/jobs" / job_id(2) / "page").exists())
+        self.assertFalse((self.handoff / "jobs" / job_id(1)).exists())
+
+    def test_a_retry_of_a_finished_step_gives_its_receipt_though_archived_pages_were_freed(self):
+        argv = self.argv("--apply", "--confirm-controller-paused")
+        code, receipt, _ = run(argv)
+        self.assertEqual(code, 0, receipt)
+        stored = (self.batch / "receipts/bridge.json").read_bytes()
+        # What prune-job-pages does to a batch whose bridge step is complete (#2508).
+        (self.batch / "bridge/jobs" / job_id(1) / "page").unlink()
+        code, again, _ = run(argv)
+        self.assertEqual(code, 0, again)
+        self.assertEqual(again["journals"], receipt["journals"])
+        self.assertEqual((self.batch / "receipts/bridge.json").read_bytes(), stored)
+        # A receipt that is not of this plan is refused.
+        changed = json.loads(stored)
+        changed["plan_sha256"] = "0" * 64
+        (self.batch / "receipts/bridge.json").write_text(json.dumps(changed))
+        code, _, errors = run(argv)
+        self.assertEqual(code, 1)
+        self.assertIn("not the receipt of this batch's bridge plan", errors[-1]["error"])
+
     def test_a_bridge_plan_resumes_only_with_its_own_manifest(self):
         argv = self.argv("--apply", "--confirm-controller-paused")
         with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):

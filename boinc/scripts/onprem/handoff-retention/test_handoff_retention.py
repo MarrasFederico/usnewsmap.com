@@ -4,10 +4,15 @@ import hashlib
 import importlib.util
 import io
 import json
+import fcntl
 import os
+import signal
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -311,6 +316,593 @@ class PruneBundles(unittest.TestCase):
             self.r.run("--delete")
         self.assertTrue((d / "pages").exists())
         self.assertFalse(self.r.journal.exists())
+
+
+DAY = 86400
+
+
+def stamp(age_days):
+    return time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() - age_days * DAY)) + "000000Z"
+
+
+class Pages:
+    """A hand-off root, a dispatch root, an archive and a kept store, with nothing of BOINC."""
+
+    def __init__(self, base):
+        base = Path(base)
+        self.root = base / "handoff"
+        (self.root / "jobs").mkdir(parents=True)
+        (self.root / ".lock").write_text("")
+        self.dispatch = base / "dispatch" / "jobs"
+        self.dispatch.mkdir(parents=True)
+        self.archive = base / "archive"
+        (self.archive / "batches").mkdir(parents=True)
+        self.kept = base / "kept"
+        (self.kept / "keep").mkdir(parents=True)
+        self.step_lock = base / "step.lock"
+        self.journal = base / "journal.jsonl"
+        self.confirmed_path = base / "confirmed.txt"
+        self.confirmed = set()
+
+    def kept_path(self, n):
+        return self.kept / "keep" / "b_one" / "sn1" / "1890-01-01" / "1" / f"{n}.jp2"
+
+    def job(self, n, *, scan=None, stage="submitted", dispatch="published", age=30, held=None,
+            dispatch_held=None, kept=True, confirm=True, jobs=None, dispatch_dir=None,
+            dispatch_plan="plan-a", dispatch_queued_at=None):
+        """One job directory with its page, journal and dispatch record, all `age` days old, and
+        (with `kept`) the same scan in the kept store."""
+        scan = b"scan %d" % n * 50 if scan is None else scan
+        job = f"{n:064x}"
+        sha = hashlib.sha256(scan).hexdigest()
+        body = {"id": job, "scan": {"sha256": sha, "bytes": len(scan)},
+                "message": {"page": f"sn1/1890-01-01/ed-1/seq-{n}", "batch": "b_one",
+                            "queued_at": "2026-01-01T00:00:00Z"}}
+        d = (jobs or self.root / "jobs") / job
+        d.mkdir(parents=True)
+        record = {"job": body, "stage": stage, "stamp": stamp(age), "plan": "plan-a"}
+        if held:
+            record["held"] = held
+        (d / "record.json").write_text(json.dumps(record))
+        (d / "request.json").write_text(json.dumps(body))
+        (d / "page").write_bytes(scan)
+        old = time.time() - age * DAY
+        paths = [d / "record.json", d / "page"]
+        if dispatch:
+            dd = (dispatch_dir or self.dispatch) / job
+            dd.mkdir(parents=True)
+            other = {"job": body, "stage": dispatch, "stamp": stamp(age), "plan": dispatch_plan}
+            if dispatch_queued_at:
+                other["job"] = dict(body, message=dict(body["message"], queued_at=dispatch_queued_at))
+            if dispatch_held:
+                other["held"] = dispatch_held
+            (dd / "record.json").write_text(json.dumps(other))
+            paths.append(dd / "record.json")
+        for path in paths:
+            os.utime(path, (old, old))
+        if kept:
+            self.kept_path(n).parent.mkdir(parents=True, exist_ok=True)
+            self.kept_path(n).write_bytes(scan)
+        if confirm:
+            self.confirmed.add(sha)
+        return d
+
+    def batch(self, number, *, complete=True, plan=None):
+        batch = self.archive / "batches" / number
+        (batch / "receipts").mkdir(parents=True)
+        (batch / "manifest.json").write_text(json.dumps({"batch": number}))
+        if plan is not None or complete:
+            (batch / "bridge-plan.json").write_text(json.dumps({"jobs": plan or {}}))
+        if complete:
+            (batch / "receipts" / "bridge.json").write_text(json.dumps({
+                "complete": True, "step": "bridge", "batch": number,
+                "manifest_sha256": hashlib.sha256((batch / "manifest.json").read_bytes()).hexdigest(),
+                "plan_sha256": hashlib.sha256((batch / "bridge-plan.json").read_bytes()).hexdigest()}))
+        return batch
+
+    def run(self, *extra, code=None):
+        shas = sorted(self.confirmed)
+        if not self.confirmed_path.exists():
+            self.confirmed_path.write_text(
+                "# " + json.dumps({"v": 1, "confirmed": len(shas)}) + "\n" + "".join(x + "\n" for x in shas))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.code = hr.main(["prune-job-pages", "--root", str(self.root), "--dispatch-jobs", str(self.dispatch),
+                     "--archive", str(self.archive), "--kept-root", str(self.kept),
+                     "--confirmed", str(self.confirmed_path), "--journal", str(self.journal),
+                     "--lock-file", str(self.step_lock), "--lock-wait-mins", "0", "--allow-root-device", *extra])
+        return json.loads(out.getvalue())
+
+
+class PruneJobPages(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.p = Pages(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def kept(self, d, why, **more):
+        """A --delete run keeps d's page for `why` and removes nothing."""
+        summary = self.p.run("--delete", **more)
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {why: 1}))
+        self.assertTrue((d / "page").exists())
+
+    def test_dry_run_is_the_default_and_changes_nothing(self):
+        d = self.p.job(1)
+        summary = self.p.run()
+        self.assertEqual((summary["pages"], summary["deleted"], summary["bytes"]), (1, False, 300))
+        self.assertTrue((d / "page").exists())
+        self.assertFalse(self.p.journal.exists())
+        self.assertFalse(self.p.step_lock.exists())  # a dry run takes no lock
+
+    def test_frees_the_page_only_and_journals_it(self):
+        d = self.p.job(1)
+        summary = self.p.run("--delete", "--commit", "abc")
+        self.assertEqual((summary["pages"], summary["bytes"], summary["bytes_freed"], summary["still_linked"]),
+                         (1, 300, 300, 0))
+        self.assertEqual(sorted(x.name for x in d.iterdir()), ["record.json", "request.json"])
+        self.assertTrue(self.p.kept_path(1).exists())
+        lines = [json.loads(x) for x in self.p.journal.read_text().splitlines()]
+        self.assertEqual([x["action"] for x in lines], ["deleting", "deleted"])
+        self.assertEqual((lines[0]["commit"], lines[0]["job"], lines[0]["bytes"]), ("abc", d.name, 300))
+        self.assertEqual(self.p.run("--delete")["pages"], 0)  # a second run finds nothing
+
+    def test_a_reserved_failed_or_unsubmitted_journal_is_kept(self):
+        for n, stage in enumerate(("prepared", "reserved", "submitting", "published", "failed"), 1):
+            self.p.job(n, stage=stage)
+        summary = self.p.run("--delete")
+        self.assertEqual(summary["pages"], 0)
+        self.assertEqual(summary["kept"], {f"journal stage is {s}": 1 for s in
+                                           ("prepared", "reserved", "submitting", "published", "failed")})
+
+    def test_a_dispatch_record_that_is_not_published_is_kept(self):
+        for n, stage in enumerate(("reserved", "submitted", "failed"), 1):
+            self.p.job(n, dispatch=stage)
+        summary = self.p.run("--delete")
+        self.assertEqual(summary["pages"], 0)
+        self.assertEqual(summary["kept"], {f"dispatch record is {s}": 1 for s in ("reserved", "submitted", "failed")})
+
+    def test_a_job_with_no_dispatch_record_is_kept(self):
+        self.kept(self.p.job(1, dispatch=None), "no dispatch record")
+
+    def test_an_unreadable_dispatch_record_is_kept(self):
+        d = self.p.job(1)
+        (self.p.dispatch / d.name / "record.json").write_text("{")
+        self.kept(d, "dispatch record is unreadable")
+
+    def test_a_held_job_is_kept(self):
+        self.p.job(1, held="trust scope held")
+        self.p.job(2, dispatch_held="trust scope held")
+        summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {"held": 2}))
+
+    def test_a_job_younger_than_the_minimum_age_is_kept(self):
+        self.kept(self.p.job(1, age=10), "newer than the minimum age")
+
+    def test_a_recently_published_old_job_is_kept(self):
+        d = self.p.job(1)
+        os.utime(self.p.dispatch / d.name / "record.json")  # published now
+        self.kept(d, "newer than the minimum age")
+
+    def test_min_age_days_is_an_option_with_a_floor(self):
+        d = self.p.job(1, age=10)
+        self.assertEqual(self.p.run("--delete", "--min-age-days", "7")["pages"], 1)
+        self.assertFalse((d / "page").exists())
+        with self.assertRaises(SystemExit):
+            self.p.run("--min-age-days", "4")
+
+    def test_a_scan_not_on_the_confirmation_list_is_kept(self):
+        self.kept(self.p.job(1, confirm=False), hr.NO_PRIMARY)
+
+    def test_a_missing_kept_copy_keeps_the_page(self):
+        self.kept(self.p.job(1, kept=False), hr.NO_PRIMARY)
+
+    def test_a_kept_copy_with_another_hash_keeps_the_page(self):
+        d = self.p.job(1)
+        self.p.kept_path(1).write_bytes(b"x" * 300)  # the size its journal names, other bytes
+        self.kept(d, hr.NO_PRIMARY)
+
+    def test_an_unreadable_kept_copy_keeps_the_page(self):
+        d = self.p.job(1)
+        self.p.kept_path(1).unlink()
+        self.p.kept_path(1).mkdir()
+        self.kept(d, hr.NO_PRIMARY)
+
+    def test_a_page_that_is_not_the_scan_its_journal_names_is_kept(self):
+        d = self.p.job(1)
+        old = (d / "page").stat().st_mtime
+        (d / "page").write_bytes(b"y" * 300)
+        os.utime(d / "page", (old, old))
+        self.p.kept_path(1).write_bytes(b"y" * 300)
+        self.kept(d, hr.NO_PRIMARY)
+
+    def test_a_page_of_another_size_than_its_journal_names_is_kept(self):
+        d = self.p.job(1)
+        old = (d / "page").stat().st_mtime
+        (d / "page").write_bytes(b"short")
+        os.utime(d / "page", (old, old))
+        self.kept(d, "page is not the scan its journal names")
+
+    def test_a_kept_copy_that_is_the_page_itself_keeps_the_page(self):
+        # The kept path resolves to the only link of the data: deleting the page would delete the scan.
+        d = self.p.job(1, kept=False)
+        self.p.kept_path(1).parent.mkdir(parents=True)
+        self.p.kept_path(1).symlink_to(d / "page")
+        self.kept(d, hr.NO_PRIMARY)
+
+    def test_the_scan_staging_tree_is_not_a_kept_store(self):
+        d = self.p.job(1)
+        (self.p.kept / ".stage-scans.pruned").write_text("")
+        with self.assertRaises(SystemExit):
+            self.p.run("--delete")
+        (self.p.kept / ".stage-scans.pruned").unlink()
+        # A kept batch directory that is a link into the staging tree.
+        stage = Path(self.tmp.name) / "stage"
+        (stage / "keep").mkdir(parents=True)
+        (stage / ".stage-scans.lock").write_text("")
+        (self.p.kept / "keep" / "b_one").rename(stage / "keep" / "b_one")
+        (self.p.kept / "keep" / "b_one").symlink_to(stage / "keep" / "b_one", target_is_directory=True)
+        self.kept(d, hr.NO_PRIMARY)
+
+    def test_a_plan_written_between_the_first_read_and_the_locks_is_seen(self):
+        d = self.p.job(1)
+        self.p.batch("0001")
+        real = hr.flocked
+
+        @contextlib.contextmanager
+        def late(*args, **kwargs):
+            self.p.batch("0002", complete=False, plan={d.name: []})
+            with real(*args, **kwargs):
+                yield
+
+        with mock.patch.object(hr, "flocked", late):
+            summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {"in an unfinished archive batch": 1}))
+
+    def test_a_kept_copy_inside_the_archive_keeps_the_page(self):
+        d = self.p.job(1, kept=False)
+        other = self.p.archive / "elsewhere"
+        other.mkdir()
+        os.link(d / "page", other / "page")
+        self.p.kept_path(1).parent.mkdir(parents=True)
+        self.p.kept_path(1).symlink_to(other / "page")
+        self.kept(d, hr.NO_PRIMARY)
+
+    def test_a_kept_copy_that_is_a_hard_link_to_the_page_keeps_the_page(self):
+        # The same inode is not a second copy, wherever its other name is.
+        d = self.p.job(1, kept=False)
+        self.p.kept_path(1).parent.mkdir(parents=True)
+        os.link(d / "page", self.p.kept_path(1))
+        self.kept(d, hr.NO_PRIMARY)
+
+    def test_a_kept_link_to_the_page_keeps_it_when_jobs_is_reached_by_another_name(self):
+        # <root>/jobs is a link to a directory outside the root and the archive, and the kept
+        # path resolves to the page there: still the page itself.
+        d = self.p.job(1, kept=False)
+        elsewhere = Path(self.tmp.name) / "elsewhere"
+        (self.p.root / "jobs").rename(elsewhere)
+        (self.p.root / "jobs").symlink_to(elsewhere, target_is_directory=True)
+        self.p.kept_path(1).parent.mkdir(parents=True)
+        self.p.kept_path(1).symlink_to(elsewhere / d.name / "page")
+        summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {hr.NO_PRIMARY: 1}))
+        self.assertTrue((elsewhere / d.name / "page").exists())
+
+    def test_a_kept_copy_that_is_a_named_pipe_keeps_the_page_and_does_not_wait(self):
+        d = self.p.job(1, kept=False)
+        self.p.kept_path(1).parent.mkdir(parents=True)
+        os.mkfifo(self.p.kept_path(1))
+        self.kept(d, hr.NO_PRIMARY)
+
+    def test_a_dispatch_record_of_a_later_queue_message_is_kept(self):
+        d = self.p.job(1, dispatch_queued_at="2026-02-02T00:00:00Z")
+        self.kept(d, "dispatch record is of another dispatch")
+
+    def test_a_dispatch_record_that_cannot_be_looked_up_is_kept(self):
+        batch = self.p.batch("0001")
+        d = self.p.job(1, jobs=batch / "bridge" / "jobs", dispatch_dir=batch / "handoff" / "dispatch" / "jobs")
+        (self.p.dispatch / d.name).mkdir()
+        (self.p.dispatch / d.name / "record.json").write_text(
+            (batch / "handoff" / "dispatch" / "jobs" / d.name / "record.json").read_text())
+        archived = str(batch / "handoff" / "dispatch" / "jobs" / d.name / "record.json")
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if str(path) == archived:
+                raise OSError(5, "Input/output error")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(hr.os, "lstat", lstat):
+            self.kept(d, "dispatch record is unreadable")
+
+    def test_a_plan_that_cannot_be_looked_up_stops_the_run(self):
+        batch = self.p.batch("0001", complete=False)
+        d = self.p.job(1)
+        plan = str(batch / "bridge-plan.json")
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if str(path) == plan:
+                raise PermissionError(13, "Permission denied")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(hr.os, "lstat", lstat), self.assertRaises(SystemExit) as stop:
+            self.p.run("--delete")
+        self.assertIn("cannot be looked up", str(stop.exception))
+        self.assertTrue((d / "page").exists())
+
+    def test_a_kept_store_that_does_not_answer_ends_the_run(self):
+        first, second = self.p.job(1), self.p.job(2)
+        slow = [sys.executable, "-c", "import time; time.sleep(60)"]
+        with mock.patch.object(hr, "KEPT_READER", slow):
+            summary = self.p.run("--delete", "--kept-read-secs", "0.2")
+        self.assertEqual(self.p.code, 1)
+        self.assertEqual((summary["pages"], summary["stopped"], summary["last"]),
+                         (0, "kept store did not answer", None))
+        self.assertTrue((first / "page").exists() and (second / "page").exists())
+
+    def test_a_stop_at_the_first_job_of_a_resumed_run_keeps_its_cursor(self):
+        first, second = self.p.job(1), self.p.job(2)
+        slow = [sys.executable, "-c", "import time; time.sleep(60)"]
+        with mock.patch.object(hr, "KEPT_READER", slow):
+            summary = self.p.run("--delete", "--kept-read-secs", "0.2", "--resume-after", f"live/{first.name}")
+        self.assertEqual((summary["stopped"], summary["last"]), ("kept store did not answer", f"live/{first.name}"))
+        self.assertTrue((second / "page").exists())
+
+    def test_a_page_that_cannot_be_read_in_time_ends_the_run(self):
+        d = self.p.job(1)
+        self.assertEqual(self.p.run()["pages"], 1)
+        real = hr.KEPT_READER
+        slow = [sys.executable, "-c", "import sys, time; time.sleep(60 if '--page' in sys.argv else 0)"]
+        with mock.patch.object(hr, "KEPT_READER", slow):
+            summary = self.p.run("--delete", "--kept-read-secs", "0.2")
+        self.assertEqual((self.p.code, summary["stopped"]), (1, "kept store did not answer"))
+        self.assertTrue((d / "page").exists())
+        self.assertEqual(real[:2], [sys.executable, "-I"])
+        self.assertEqual(hr.WATCHDOG[:2], [sys.executable, "-I"])
+
+    def test_a_dispatch_archive_with_no_batches_stops_the_run(self):
+        d = self.p.job(1)
+        empty = Path(self.tmp.name) / "not-mounted"
+        empty.mkdir()
+        with self.assertRaises(SystemExit) as stop:
+            self.p.run("--delete", "--dispatch-archive", str(empty))
+        self.assertIn("is it mounted", str(stop.exception))
+        self.assertTrue((d / "page").exists())
+
+    def test_a_run_that_stalls_under_the_locks_is_killed_and_frees_them(self):
+        d = self.p.job(1)
+        self.assertEqual(self.p.run()["pages"], 1)
+        fifo = Path(self.tmp.name) / "journal.fifo"
+        os.mkfifo(fifo)  # opening it to append waits for a reader that never comes
+        argv = [sys.executable, "-I", hr.__file__, "prune-job-pages", "--root", str(self.p.root),
+             "--dispatch-jobs", str(self.p.dispatch), "--archive", str(self.p.archive),
+             "--kept-root", str(self.p.kept), "--confirmed", str(self.p.confirmed_path),
+             "--journal", str(fifo), "--lock-file", str(self.p.step_lock), "--lock-wait-mins", "0",
+             "--kept-read-secs", "0.5", "--stall-secs", "1", "--allow-root-device", "--delete"]
+        run = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, -signal.SIGKILL)
+        self.assertIn("while it held the locks", run.stderr)
+        self.assertTrue((d / "page").exists())
+        with open(self.p.step_lock, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.path.exists("/dev/full"):
+            # A message that cannot be written does not stop the kill.
+            with open("/dev/full", "w") as full:
+                run = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=full, timeout=60)
+            self.assertEqual(run.returncode, -signal.SIGKILL)
+
+    def test_an_archive_on_the_root_filesystem_stops_the_run(self):
+        d = self.p.job(1)
+        other = Path(self.tmp.name) / "other"
+        (other / "batches").mkdir(parents=True)
+        self.assertEqual(self.p.run("--delete", "--max-jobs", "0")["pages"], 0)
+        argv = ["prune-job-pages", "--root", str(self.p.root), "--dispatch-jobs", str(self.p.dispatch),
+                "--kept-root", str(self.p.kept), "--confirmed", str(self.p.confirmed_path),
+                "--journal", str(self.p.journal), "--lock-file", str(self.p.step_lock),
+                "--lock-wait-mins", "0", "--delete"]
+        for archives in (["--archive", str(self.p.archive)],
+                         ["--archive", str(self.p.archive), "--dispatch-archive", str(other)]):
+            # The temporary directory stands for the root filesystem: the archive is on its device.
+            with mock.patch.object(hr, "ROOT_FILESYSTEM", self.tmp.name), self.assertRaises(SystemExit) as stop:
+                hr.main(argv + archives)
+            self.assertIn("is on the root filesystem", str(stop.exception))
+        self.assertTrue((d / "page").exists())
+
+    def test_a_staging_mark_that_cannot_be_looked_up_is_not_read_as_absent(self):
+        d = self.p.job(1)
+        mark = str(self.p.kept / hr.STAGE_MARKS[0])
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if str(path) == mark:
+                raise OSError(5, "Input/output error")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(hr.os, "lstat", lstat):
+            with self.assertRaises(SystemExit):
+                hr.staged(str(self.p.kept))
+            with self.assertRaises(SystemExit):
+                hr.main(["kept-digest", "--bytes", "1", "--page", str(self.p.kept / "none"),
+                         "--candidate", str(self.p.kept_path(1))])
+            with self.assertRaises(SystemExit):
+                self.p.run("--delete")
+        self.assertTrue((d / "page").exists())
+
+    def test_a_dispatch_record_of_another_plan_or_page_is_kept(self):
+        self.p.job(1, dispatch_plan="plan-b")
+        d = self.p.job(2)
+        path = self.p.dispatch / d.name / "record.json"
+        other = json.loads(path.read_text())
+        other["job"] = dict(other["job"], message={"page": "sn1/1890-01-01/ed-1/seq-9", "batch": "b_one"})
+        old = path.stat().st_mtime
+        path.write_text(json.dumps(other))
+        os.utime(path, (old, old))
+        summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {"dispatch record is of another dispatch": 2}))
+
+    def test_an_archived_job_is_judged_by_the_dispatch_record_archived_with_it(self):
+        batch = self.p.batch("0001")
+        d = self.p.job(1, jobs=batch / "bridge" / "jobs", dispatch="reserved",
+                       dispatch_dir=batch / "handoff" / "dispatch" / "jobs")
+        # The same job id, published, in the live dispatch root.
+        live = self.p.dispatch / d.name
+        live.mkdir()
+        record = json.loads((batch / "handoff" / "dispatch" / "jobs" / d.name / "record.json").read_text())
+        (live / "record.json").write_text(json.dumps(dict(record, stage="published")))
+        os.utime(live / "record.json", (time.time() - 30 * DAY,) * 2)
+        self.kept(d, "dispatch record is reserved")
+
+    def test_an_archive_without_batches_stops_the_run(self):
+        d = self.p.job(1)
+        (self.p.archive / "batches").rmdir()  # what an archive that is not mounted looks like
+        for delete in ((), ("--delete",)):
+            with self.assertRaises(SystemExit):
+                self.p.run(*delete)
+        self.assertTrue((d / "page").exists())
+
+    def test_max_checks_counts_kept_pages_and_resume_after_goes_past_them(self):
+        refused = [self.p.job(n, kept=False) for n in (1, 2)]
+        good = self.p.job(3)
+        summary = self.p.run("--delete", "--max-checks", "2")
+        self.assertEqual((summary["pages"], summary["checked"], summary["stopped"]), (0, 2, "bound reached"))
+        self.assertEqual(summary["last"], f"live/{refused[1].name}")
+        self.assertTrue((good / "page").exists())
+        summary = self.p.run("--delete", "--max-checks", "2", "--resume-after", summary["last"])
+        self.assertEqual((summary["pages"], summary["checked"], summary["stopped"]), (1, 1, None))
+        self.assertFalse((good / "page").exists())
+        with self.assertRaises(SystemExit):
+            self.p.run("--resume-after", "somewhere")
+
+    def test_an_archived_page_goes_under_the_same_conditions(self):
+        batch = self.p.batch("0001")
+        gone = self.p.job(1, jobs=batch / "bridge" / "jobs")
+        reserved = self.p.job(2, jobs=batch / "bridge" / "jobs", dispatch="reserved")
+        # A dispatch record archived with the batch, not in the live dispatch root.
+        archived = self.p.job(3, jobs=batch / "bridge" / "jobs",
+                              dispatch_dir=batch / "handoff" / "dispatch" / "jobs")
+        summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (2, {"dispatch record is reserved": 1}))
+        self.assertFalse((gone / "page").exists())
+        self.assertFalse((archived / "page").exists())
+        self.assertTrue((reserved / "page").exists())
+
+    def test_a_batch_whose_bridge_step_is_not_complete_is_left_alone(self):
+        live = self.p.job(1)
+        batch = self.p.batch("0001", complete=False, plan={live.name: []})
+        half = self.p.job(2, jobs=batch / "bridge" / "jobs")
+        summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {"in an unfinished archive batch": 1}))
+        self.assertTrue((live / "page").exists())
+        self.assertTrue((half / "page").exists())
+
+    def test_a_receipt_that_is_not_of_the_batchs_plan_stops_the_run(self):
+        live = self.p.job(1)
+        batch = self.p.batch("0001", plan={live.name: []})
+        archived = self.p.job(2, jobs=batch / "bridge" / "jobs")
+        path = batch / "receipts" / "bridge.json"
+        good = json.loads(path.read_text())
+        for bad in ({}, dict(good, complete=False), dict(good, batch="0002"), dict(good, plan_sha256="0" * 64),
+                    dict(good, manifest_sha256="0" * 64)):
+            path.write_text(json.dumps(bad))
+            with self.assertRaises(SystemExit):
+                self.p.run("--delete")
+        self.assertTrue((live / "page").exists() and (archived / "page").exists())
+        path.write_text(json.dumps(good))
+        self.assertEqual(self.p.run("--delete")["pages"], 2)
+
+    def test_a_batch_that_is_a_link_stops_the_run(self):
+        d = self.p.job(1)
+        batch = self.p.batch("0001", complete=False, plan={d.name: []})
+        batch.rename(self.p.archive / "moved")
+        batch.symlink_to(self.p.archive / "moved", target_is_directory=True)
+        with self.assertRaises(SystemExit):
+            self.p.run("--delete")
+        self.assertTrue((d / "page").exists())
+
+    def test_a_minimum_age_that_is_not_a_number_is_refused(self):
+        d = self.p.job(1, age=0)
+        for value in ("nan", "inf", "-inf"):
+            with self.assertRaises(SystemExit):
+                self.p.run("--delete", "--min-age-days", value)
+        self.assertTrue((d / "page").exists())
+
+    def test_max_examined_counts_every_job_and_resume_after_goes_past_them(self):
+        young = [self.p.job(n, age=1) for n in (1, 2)]
+        good = self.p.job(3)
+        summary = self.p.run("--delete", "--max-examined", "2")
+        self.assertEqual((summary["pages"], summary["examined"], summary["stopped"]), (0, 2, "bound reached"))
+        self.assertEqual(summary["last"], f"live/{young[1].name}")
+        summary = self.p.run("--delete", "--max-examined", "2", "--resume-after", summary["last"])
+        self.assertEqual((summary["pages"], summary["examined"], summary["stopped"]), (1, 1, None))
+        self.assertFalse((good / "page").exists())
+
+    def test_an_unreadable_unfinished_plan_stops_the_run(self):
+        d = self.p.job(1)
+        batch = self.p.batch("0001", complete=False)
+        (batch / "bridge-plan.json").write_text("{")
+        with self.assertRaises(SystemExit):
+            self.p.run("--delete")
+        self.assertTrue((d / "page").exists())
+
+    def test_hard_links_free_space_only_when_the_last_one_goes(self):
+        live = self.p.job(1)
+        batch = self.p.batch("0001")
+        copy = batch / "bridge" / "jobs" / live.name
+        copy.mkdir(parents=True)
+        for name in ("page", "record.json", "request.json"):
+            os.link(live / name, copy / name)
+        for delete in ((), ("--delete",)):
+            summary = self.p.run(*delete)
+            self.assertEqual((summary["pages"], summary["bytes"], summary["bytes_freed"], summary["still_linked"]),
+                             (2, 600, 300, 1))
+        self.assertFalse((live / "page").exists() or (copy / "page").exists())
+        lines = [json.loads(x) for x in self.p.journal.read_text().splitlines() if '"deleted"' in x]
+        self.assertEqual([x["last_link"] for x in lines], [False, True])
+
+    def test_a_held_bridge_lock_stops_the_run_with_nothing_deleted(self):
+        import fcntl
+        d = self.p.job(1)
+        for lock in (self.p.root / ".lock", self.p.step_lock):
+            with open(lock, "a") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(SystemExit):
+                    self.p.run("--delete")
+            self.assertTrue((d / "page").exists())
+        self.assertEqual(self.p.run()["pages"], 1)
+
+    def test_a_missing_bridge_lock_is_not_created(self):
+        d = self.p.job(1)
+        (self.p.root / ".lock").unlink()
+        with self.assertRaises(SystemExit):
+            self.p.run("--delete")
+        self.assertTrue((d / "page").exists())
+        self.assertFalse((self.p.root / ".lock").exists())
+
+    def test_a_missing_or_stale_confirmation_list_stops_the_run(self):
+        d = self.p.job(1)
+        self.p.confirmed_path.write_text("not a list\n")
+        with self.assertRaises(SystemExit):
+            self.p.run("--delete")
+        self.assertTrue((d / "page").exists())
+
+    def test_bounds(self):
+        for n in (1, 2, 3):
+            self.p.job(n)
+        summary = self.p.run("--delete", "--max-jobs", "2")
+        self.assertEqual((summary["pages"], summary["stopped"]), (2, "bound reached"))
+        summary = self.p.run("--delete", "--max-bytes", "100")
+        self.assertEqual((summary["pages"], summary["stopped"]), (0, "bound reached"))
+
+    def test_a_page_that_is_a_link_or_a_stray_name_is_never_followed(self):
+        d = self.p.job(1)
+        (d / "page").unlink()
+        (d / "page").symlink_to(self.p.kept_path(1))
+        (self.p.root / "jobs" / "notes").mkdir()
+        summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {"page is not a regular file": 1}))
+        self.assertTrue(self.p.kept_path(1).exists())
 
 
 if __name__ == "__main__":
