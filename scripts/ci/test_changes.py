@@ -309,10 +309,6 @@ class Quickwit(unittest.TestCase):
         self.assertTrue(flags["quickwit_parity"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class BoincPages(unittest.TestCase):
     """A change to the BOINC project's web pages alone runs only their PHP check."""
 
@@ -1497,3 +1493,19 @@ class Wiring(unittest.TestCase):
                      "dist/usnm-ocr-tesseract.image-id"]:
             self.assertIn(file, check)
             self.assertIn(file, release)
+
+
+def load_tests(loader, tests, pattern):
+    """Every class here but BuildInputs, which test_changes_build_inputs.py runs.
+
+    One module runs in one script-test shard, and this one took longer than a third of all the
+    script tests together, so its largest class runs as a module of its own. Leaving the class
+    out here runs each of its tests once.
+    """
+    cases = [value for value in globals().values()
+             if isinstance(value, type) and issubclass(value, unittest.TestCase) and value is not BuildInputs]
+    return unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in cases)
+
+
+if __name__ == "__main__":
+    unittest.main()
